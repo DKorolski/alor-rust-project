@@ -9,9 +9,10 @@ use std::{
 type Reply = Result<Message, tokio_tungstenite::tungstenite::Error>;
 
 #[test]
-fn remote_termination_reconnects_only_in_md_scope() {
+fn remote_termination_recovers_in_md_and_v1_but_preserves_legacy_trading_behavior() {
     for reason in [ConnectionExit::RemoteClose, ConnectionExit::RemoteEof] {
         assert!(reason.reconnects(SubscriptionScope::MarketDataOnly));
+        assert!(reason.reconnects(SubscriptionScope::TradingTerminalV1));
         assert!(!reason.reconnects(SubscriptionScope::Trading));
     }
 }
@@ -21,6 +22,7 @@ fn requested_termination_does_not_reconnect() {
     for scope in [
         SubscriptionScope::MarketDataOnly,
         SubscriptionScope::Trading,
+        SubscriptionScope::TradingTerminalV1,
     ] {
         for reason in [
             ConnectionExit::RequestedShutdown,
@@ -253,6 +255,15 @@ async fn scoped_subscribe(scope: SubscriptionScope, warm: bool) -> Vec<String> {
 
 #[tokio::test]
 async fn md_only_does_not_activate_rejected_or_missing_status_ack() {
+    rejects_bad_ack(SubscriptionScope::MarketDataOnly).await;
+}
+
+#[tokio::test]
+async fn gateway_v1_does_not_activate_rejected_or_missing_bars_ack() {
+    rejects_bad_ack(SubscriptionScope::TradingTerminalV1).await;
+}
+
+async fn rejects_bad_ack(scope: SubscriptionScope) {
     for ack_code in [Some(401), None] {
         let cfg = config();
         let (tx, mut replies) = futures::channel::mpsc::unbounded();
@@ -280,7 +291,7 @@ async fn md_only_does_not_activate_rejected_or_missing_status_ack() {
                 1000,
                 1,
                 1,
-                SubscriptionScope::MarketDataOnly
+                scope
             )
             .await
             .is_err()
@@ -304,7 +315,26 @@ async fn md_only_initial_and_resubscribe_never_emit_account_opcodes() {
 }
 
 #[tokio::test]
+async fn gateway_v1_keeps_full_account_subscriptions_on_initial_and_warm_connect() {
+    for warm in [false, true] {
+        assert_eq!(
+            scoped_subscribe(SubscriptionScope::TradingTerminalV1, warm).await,
+            scoped_subscribe(SubscriptionScope::Trading, warm).await
+        );
+    }
+}
+
+#[tokio::test]
 async fn md_history_before_status_is_preserved_but_does_not_confirm_subscription() {
+    history_before_status(SubscriptionScope::MarketDataOnly).await;
+}
+
+#[tokio::test]
+async fn gateway_v1_history_before_status_cannot_be_mistaken_for_a_bars_ack() {
+    history_before_status(SubscriptionScope::TradingTerminalV1).await;
+}
+
+async fn history_before_status(scope: SubscriptionScope) {
     for code in [Some(200), Some(401), None] {
         let (events, mut rx) = mpsc::channel(32);
         let mut manager = SubscriptionManager::default();
@@ -343,7 +373,7 @@ async fn md_history_before_status_is_preserved_but_does_not_confirm_subscription
             &manager,
             &last,
             1,
-            SubscriptionScope::MarketDataOnly,
+            scope,
         )
         .await;
         if let Some(code) = code {

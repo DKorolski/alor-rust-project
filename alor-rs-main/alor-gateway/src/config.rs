@@ -35,6 +35,7 @@ impl ControlCwsMode {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AlorGatewayConfig {
+    pub terminal_bar: Option<crate::terminal_bar::TerminalPolicy>,
     pub portfolio: String,
     pub exchange: String,
     pub instrument_group: String,
@@ -133,6 +134,7 @@ impl AlorGatewayConfig {
         )?;
 
         Ok(Self {
+            terminal_bar: None,
             portfolio: get_required("ALOR_PORTFOLIO")?,
             exchange: env::var("ALOR_EXCHANGE").unwrap_or_else(|_| "MOEX".to_string()),
             instrument_group: env::var("ALOR_INSTRUMENT_GROUP")
@@ -270,6 +272,7 @@ impl AlorGatewayConfig {
         )?;
 
         let config = Self {
+            terminal_bar: None,
             portfolio: get_required_with_source("ALOR_PORTFOLIO", &mut sources)?,
             exchange: env_with_source("ALOR_EXCHANGE", "MOEX", &mut sources),
             instrument_group: env_with_source("ALOR_INSTRUMENT_GROUP", "RFUD", &mut sources),
@@ -543,6 +546,7 @@ impl AlorGatewayConfig {
         let (refresh_token, _refresh_token_source) = resolve_refresh_token_from_file(&file_cfg)?;
 
         Ok(Self {
+            terminal_bar: file_cfg.terminal_bar.clone(),
             portfolio: file_cfg
                 .portfolio
                 .ok_or(ConfigError::MissingField("portfolio"))?,
@@ -765,6 +769,7 @@ impl AlorGatewayConfig {
         let (refresh_token, refresh_token_source) = resolve_refresh_token_from_file(&file_cfg)?;
 
         let config = Self {
+            terminal_bar: file_cfg.terminal_bar.clone(),
             portfolio: file_cfg
                 .portfolio
                 .clone()
@@ -984,6 +989,7 @@ pub enum ConfigError {
 
 #[derive(Debug, Deserialize)]
 struct FileConfig {
+    terminal_bar: Option<crate::terminal_bar::TerminalPolicy>,
     general: Option<GeneralConfig>,
     portfolio: Option<String>,
     exchange: Option<String>,
@@ -1679,6 +1685,49 @@ mod tests {
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn gateway_v1_policy_is_opt_in_and_both_file_loaders_keep_the_full_gateway() {
+        let _guard = env_lock().lock().unwrap();
+        unsafe {
+            std::env::set_var("ALOR_REFRESH_TOKEN", "owned-config-fixture");
+        }
+        let path = write_temp_config("gateway-v1-disabled", "portfolio = \"fixture\"\n");
+        assert!(
+            AlorGatewayConfig::from_file(path.clone())
+                .unwrap()
+                .terminal_bar
+                .is_none()
+        );
+        assert!(
+            AlorGatewayConfig::from_file_with_sources(path.clone())
+                .unwrap()
+                .config
+                .terminal_bar
+                .is_none()
+        );
+        std::fs::remove_file(path).unwrap();
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../configs/examples/gateway-v1.usdrubf.canary.toml");
+        for cfg in [
+            AlorGatewayConfig::from_file(example.to_string_lossy().into()).unwrap(),
+            AlorGatewayConfig::from_file_with_sources(example.to_string_lossy().into())
+                .unwrap()
+                .config,
+        ] {
+            let policy = cfg.terminal_bar.as_ref().unwrap();
+            policy.validate().unwrap();
+            assert!(policy.enabled);
+            assert_eq!(cfg.tf_sec, 600);
+            assert!(!cfg.skip_history_positions);
+            assert!(!cfg.skip_history_orders);
+            assert_eq!(cfg.control_cws_mode, ControlCwsMode::ActionScoped);
+            assert!(cfg.action_scope_enable_market);
+        }
+        unsafe {
+            std::env::remove_var("ALOR_REFRESH_TOKEN");
+        }
     }
 
     fn write_temp_config(name: &str, body: &str) -> String {

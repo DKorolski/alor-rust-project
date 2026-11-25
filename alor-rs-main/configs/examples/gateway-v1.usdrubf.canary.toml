@@ -1,0 +1,64 @@
+# Full gateway candidate. No strategy runtime; fresh dedicated Redis only.
+# Set ALOR_REFRESH_TOKEN externally and replace the portfolio before deployment.
+# Review activation date and instrument calendar; this is NOT a VPS launch config.
+portfolio = "CANARY_PORTFOLIO"
+exchange = "MOEX"
+instrument_group = "RFUD"
+symbols = ["USDRUBF"]
+tf_sec = 600
+from_ts = 0
+ws_url = "wss://api.alor.ru/ws"
+cws_url = "wss://api.alor.ru/cws"
+oauth_url = "https://oauth.alor.ru/refresh"
+skip_history_bars = false
+skip_history_positions = false
+skip_history_orders = false
+history_sessions = 4
+history_days_back = 4
+session_rollover_hour_utc = 6
+max_silence_bars_sec = 1200
+health_listen_addr = "127.0.0.1:8291"
+log_positions_filter = ["USDRUBF"]
+log_cash_positions = false
+log_existing_snapshot_orders = false
+control_cws_mode = "action_scoped"
+action_scope_enable_create_limit = true
+action_scope_enable_market = true
+action_scope_enable_delete_limit = true
+action_scope_enable_replace_limit = false
+action_scope_enable_exit = true
+action_scope_open_timeout_ms = 5000
+action_scope_authorize_timeout_ms = 5000
+action_scope_force_token_refresh_before_authorize = true
+action_scope_followup_window_ms = 5000
+action_scope_max_session_lifetime_ms = 15000
+action_scope_close_timeout_ms = 2000
+
+[ws]
+ws_idle_timeout_sec = 70
+ws_ping_interval_sec = 30
+ws_ping_timeout_sec = 15
+subscribe_ack_timeout_ms = 5000
+subscribe_ack_retries = 3
+
+[reconnect]
+warm_reconnect_max_gap_sec = 21600
+gap_backfill_padding_bars = 2
+cold_start_history_days_back = 4
+bar_silence_resync_min_sec = 1200
+
+[general]
+price_step = 0.01
+volume_step = 1
+
+[terminal_bar]
+enabled = true
+first_live_session = "2026-11-25"
+grace_seconds = 10
+max_lateness_seconds = 90
+max_heartbeat_age_seconds = 45
+max_clock_step_seconds = 5
+
+[terminal_bar.symbols.USDRUBF]
+weekday_end = "23:50:00"
+# Add weekend_end / date overrides only after calendar review for this instrument.

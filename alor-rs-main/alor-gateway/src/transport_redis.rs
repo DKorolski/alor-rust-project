@@ -15,6 +15,8 @@ use crate::models::{
 };
 use crate::transport::{CommandEnvelope, CommandSink, CommandSource, EventSink, TransportConfig};
 
+mod confirmed;
+
 pub struct RedisEventSink {
     client: redis::Client,
     config: TransportConfig,
@@ -56,6 +58,26 @@ impl RedisEventSink {
 
 #[async_trait]
 impl EventSink for RedisEventSink {
+    async fn audit_bar_observation(
+        &self,
+        bar: BarEvent,
+        received: i64,
+        generation: u64,
+    ) -> Result<bool> {
+        self.confirmed_audit(bar, received, generation).await
+    }
+    async fn confirmed_bar_head(&self) -> Result<Option<BarEvent>> {
+        self.confirmed_head().await
+    }
+
+    async fn publish_confirmed_bar(
+        &self,
+        event: BarEvent,
+        evidence: serde_json::Value,
+    ) -> Result<String> {
+        self.confirmed_publish(event, evidence).await
+    }
+
     async fn publish_bar(&self, event: BarEvent) -> Result<()> {
         self.publish_event(
             &self.config.streams.bars,

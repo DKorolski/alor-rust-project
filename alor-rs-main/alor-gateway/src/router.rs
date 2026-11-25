@@ -7,10 +7,25 @@ use tracing::{debug, trace, warn};
 
 use crate::models::{BarEvent, DataOrigin, OrderEvent, PositionEvent, StopOrderEvent, TradeEvent};
 
+mod candidate;
+pub(crate) mod publication;
+
 pub struct Router;
 
 #[derive(Debug)]
 pub enum RouterCommand {
+    GatewayFeed {
+        feed: crate::terminal_bar::FeedEvidence,
+        clock: crate::terminal_bar::Clock,
+    },
+    GatewayFrame {
+        value: Value,
+        generation: u64,
+        received_at_utc: i64,
+    },
+    GatewayDrained {
+        clock: crate::terminal_bar::Clock,
+    },
     UpdateSubscribeWallclock {
         wallclock_ts: i64,
         history_origin: DataOrigin,
@@ -23,6 +38,7 @@ pub enum RouterControl {
 }
 
 pub struct RouterStreams {
+    pub(crate) publication: Option<std::sync::Arc<publication::Publication>>,
     pub bars_rx: mpsc::Receiver<BarEvent>,
     pub positions_rx: mpsc::Receiver<PositionEvent>,
     pub orders_rx: mpsc::Receiver<OrderEvent>,
@@ -56,6 +72,7 @@ impl Router {
                                 live_cutoff_ts = Some(wallclock_ts - (2 * tf_sec));
                                 history_origin = origin;
                             }
+                            Some(_) => {}
                             None => break,
                         }
                     }
@@ -137,6 +154,7 @@ impl Router {
         (
             cmd_tx,
             RouterStreams {
+                publication: None,
                 bars_rx,
                 positions_rx,
                 orders_rx,

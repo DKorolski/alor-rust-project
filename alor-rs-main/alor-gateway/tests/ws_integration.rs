@@ -18,6 +18,120 @@ use support::mock_ws::{MockWsEvent, MockWsServer, parse_guid, parse_opcode};
 #[derive(Default)]
 struct TestStrategy;
 
+struct CandidateSink {
+    inner: alor_gateway::transport::InprocEventSink,
+    accepted: parking_lot::Mutex<Vec<BarEvent>>,
+}
+
+#[async_trait::async_trait]
+impl alor_gateway::transport::EventSink for CandidateSink {
+    async fn confirmed_bar_head(&self) -> anyhow::Result<Option<BarEvent>> {
+        Ok(None)
+    }
+    async fn publish_confirmed_bar(&self, bar: BarEvent, _proof: Value) -> anyhow::Result<String> {
+        let id = format!("{}-0", bar.close_time_utc * 1000);
+        self.accepted.lock().push(bar);
+        Ok(id)
+    }
+    async fn audit_bar_observation(
+        &self,
+        _bar: BarEvent,
+        _received: i64,
+        _generation: u64,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    async fn publish_bar(&self, _bar: BarEvent) -> anyhow::Result<()> {
+        anyhow::bail!("candidate must not also publish through the legacy queue")
+    }
+    async fn publish_order(&self, e: alor_gateway::models::OrderEvent) -> anyhow::Result<()> {
+        self.inner.publish_order(e).await
+    }
+    async fn publish_stop_order(
+        &self,
+        e: alor_gateway::models::StopOrderEvent,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_stop_order(e).await
+    }
+    async fn publish_trade(&self, e: alor_gateway::models::TradeEvent) -> anyhow::Result<()> {
+        self.inner.publish_trade(e).await
+    }
+    async fn publish_position(&self, e: alor_gateway::models::PositionEvent) -> anyhow::Result<()> {
+        self.inner.publish_position(e).await
+    }
+    async fn publish_health(&self, e: alor_gateway::health::HealthState) -> anyhow::Result<()> {
+        self.inner.publish_health(e).await
+    }
+    async fn publish_snapshot_orders(
+        &self,
+        e: alor_gateway::models::OrdersSnapshot,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_snapshot_orders(e).await
+    }
+    async fn publish_snapshot_stop_orders(
+        &self,
+        e: alor_gateway::models::StopOrdersSnapshot,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_snapshot_stop_orders(e).await
+    }
+    async fn publish_snapshot_positions(
+        &self,
+        e: alor_gateway::models::PositionsSnapshot,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_snapshot_positions(e).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_v1_full_transport_without_strategy_does_not_mutate_existing_account_orders() {
+    use alor_gateway::services::command_consumer::{
+        CommandConsumerConfig, CommandConsumerInfo, InMemoryIdempotency,
+    };
+    use alor_gateway::supervisor::CommandTransport;
+    use std::sync::Arc;
+    let result=timeout(Duration::from_secs(15),async{
+        let (ws_server,mut ws_events)=MockWsServer::start().await.unwrap();
+        let cws=MockCwsServer::start().await.unwrap();
+        let report=NamedTempFile::new().unwrap();let dump=NamedTempFile::new().unwrap();
+        let mut cfg=test_config(ws_server.ws_url(),cws.ws_url(),report.path().to_string_lossy().into(),dump.path().to_string_lossy().into());
+        cfg.tf_sec=600;cfg.control_cws_mode=ControlCwsMode::ActionScoped;
+        let day=(chrono::Utc::now()+chrono::Duration::hours(3)).date_naive();
+        cfg.terminal_bar=Some(serde_json::from_value(serde_json::json!({"enabled":true,"first_live_session":day,
+            "grace_seconds":10,"max_lateness_seconds":90,"max_heartbeat_age_seconds":45,"max_clock_step_seconds":5,
+            "symbols":{"TEST":{"weekday_end":"23:50:00","weekend_end":"19:00:00"}}})).unwrap());
+        let (events,mut output,commands,_empty_source,_acks)=alor_gateway::transport::InprocTransport::new(256).split();
+        let sink=Arc::new(CandidateSink{inner:events,accepted:Default::default()});
+        let command_transport=CommandTransport{source:Box::new(_empty_source),sink:Arc::new(commands.clone()),
+            idempotency:Arc::new(InMemoryIdempotency::new(CommandConsumerConfig::default().idempotency_ttl,100)),
+            info:CommandConsumerInfo{consumer_group:"owned-empty".into(),consumer_name:"owned".into(),stream:"owned-no-producers".into(),block_ms:10}};
+        let supervisor=Supervisor::new_with_token(cfg,"test-token".into());
+        let handle=supervisor.start_transport_with_handle(sink.clone(),Some(command_transport));
+        let mut emitted=handle.subscribe_emitted_bars();
+        let conn=wait_for_connection(&mut ws_events).await;
+        let guid=ack_subscriptions(&ws_server,&mut ws_events,conn).await;
+        ws_server.send_text(conn,serde_json::json!({"data":{"symbol":"TEST","qty":3,"avgPrice":100.}}).to_string()).await.unwrap();
+        ws_server.send_text(conn,serde_json::json!({"data":{"symbol":"TEST","id":77,"status":"working","side":"sell","qty":3,"filled":0,"price":101.}}).to_string()).await.unwrap();
+        let label=chrono::Utc::now().timestamp()/600*600;
+        for ts in [label-1800,label-1200,label-600,label]{ws_server.send_text(conn,bar_message("TEST",ts,&guid)).await.unwrap();}
+        assert_eq!(collect_close_times(&mut emitted,3,Duration::from_secs(2)).await,vec![label-1800,label-1200,label-600]);
+        for _ in 0..50{
+            if handle.state_snapshot().cws_authorized{break;}
+            sleep(Duration::from_millis(10)).await;
+        }
+        let health=handle.state_snapshot();assert!(health.cws_authorized);assert!(health.command_consumer_alive);
+        assert_eq!(health.commands_received_total,0);assert_eq!(health.action_scope_send_total,0);
+        assert_eq!(sink.accepted.lock().len(),3);
+        assert!(cws.snapshot_requests().iter().all(|r|r.opcode=="authorize"));
+        let mut seen_order=false;
+        while let Ok(Some(event))=timeout(Duration::from_millis(10),output.next_event()).await{
+            if matches!(event,alor_gateway::transport::EventMessage::Order(_)){seen_order=true;break;}
+        }
+        assert!(seen_order,"working account order must remain observable");
+        handle.stop().await.unwrap();
+    }).await;
+    assert!(result.is_ok(), "full gateway_v1 fixture timed out");
+}
+
 impl StrategyCore for TestStrategy {
     fn on_bar(&mut self, _bar: StrategyBar, _ctx: StrategyContext) -> Vec<Action> {
         Vec::new()
@@ -465,6 +579,7 @@ fn test_config(
     bar_dump_path: String,
 ) -> AlorGatewayConfig {
     AlorGatewayConfig {
+        terminal_bar: None,
         portfolio: "TEST".to_string(),
         exchange: "MOEX".to_string(),
         instrument_group: "RFUD".to_string(),

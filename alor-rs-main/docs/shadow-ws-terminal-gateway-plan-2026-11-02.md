@@ -1,6 +1,15 @@
 # Shadow WS Gateway and Terminal-Bar Validation Plan
 
 Date: 2026-11-02.
+November25 follow-up: the agreed next integration line is the
+[gateway v1 parallel canary](gateway-v1-terminal-canary-plan-2026-11-25.md).
+It reuses the implemented terminal core in a FULL common-gateway candidate,
+initially without strategy runtimes and with fresh isolated Redis/no command
+producers. The MD-only role below describes the earlier standalone-source line,
+not a prerequisite for gateway_v1. Old gateways remain controls. This is not a
+claim of a deployed terminal-capable production gateway or approval to retarget
+existing shadows.
+
 Status: implementation in progress; isolated smoke and prospective shadow soak
 are authorized. The [component progress note](shadow-ws-terminal-implementation-2026-11-02.md)
 records the first core/transport slice and its verification boundary. No deployed

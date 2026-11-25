@@ -12,6 +12,8 @@ use alor_types::MarketState;
 
 #[derive(Debug, Serialize)]
 struct ReadinessResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gateway_v1: Option<crate::health::GatewayV1Health>,
     readiness: bool,
     gateway_phase: GatewayPhase,
     last_resync_mode: ResyncMode,
@@ -259,6 +261,7 @@ async fn readiness(
     (
         status,
         Json(ReadinessResponse {
+            gateway_v1: guard.gateway_v1.clone(),
             readiness: guard.readiness,
             gateway_phase: guard.gateway_phase,
             last_resync_mode: guard.last_resync_mode,

@@ -209,6 +209,50 @@ fn same_bar(a: &BarEvent, b: &BarEvent) -> bool {
 }
 
 impl TerminalFinalizer {
+    /// The full gateway owns the buffer and durable watermark. Reuse terminal
+    /// validation without applying standalone-source limits to ordinary bars.
+    pub fn propose_gateway_terminal(
+        &mut self,
+        bar: &BarEvent,
+        first_received: i64,
+        last_received: i64,
+        generation: u64,
+        now: Clock,
+    ) -> Result<Option<Release>> {
+        self.check_clock(now)?;
+        if !self.policy.enabled
+            || date(now.utc)? < self.policy.first_live_session
+            || self
+                .policy
+                .symbols
+                .get(&bar.symbol)
+                .and_then(|calendar| calendar.terminal_label(date(now.utc).ok()?))
+                != Some(bar.close_time_utc)
+            || now.utc < bar.close_time_utc + TF + self.policy.grace_seconds
+        {
+            return Ok(None);
+        }
+        self.validate_bar(bar, now.utc)?;
+        ensure!(
+            bar.close_time_utc <= first_received
+                && first_received <= last_received
+                && last_received <= now.utc,
+            "invalid gateway receipt provenance"
+        );
+        self.proposal(
+            &Buffered {
+                bar: bar.clone(),
+                generation,
+                first_received,
+                last_received,
+            },
+            now,
+            ReleaseReason::SessionBoundaryWs,
+            None,
+        )
+        .map(Some)
+    }
+
     pub fn new(policy: TerminalPolicy) -> Result<Self> {
         Self::construct(policy, None, None)
     }

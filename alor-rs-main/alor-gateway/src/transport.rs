@@ -80,6 +80,24 @@ pub struct StreamNames {
 
 #[async_trait]
 pub trait EventSink: Send + Sync {
+    async fn audit_bar_observation(
+        &self,
+        _bar: BarEvent,
+        _received: i64,
+        _generation: u64,
+    ) -> Result<bool> {
+        anyhow::bail!("sink does not support gateway_v1 revision audit")
+    }
+    async fn confirmed_bar_head(&self) -> Result<Option<BarEvent>> {
+        anyhow::bail!("sink does not support gateway_v1 confirmed publication")
+    }
+    async fn publish_confirmed_bar(
+        &self,
+        _event: BarEvent,
+        _evidence: serde_json::Value,
+    ) -> Result<String> {
+        anyhow::bail!("sink does not support gateway_v1 confirmed publication")
+    }
     async fn publish_bar(&self, event: BarEvent) -> Result<()>;
     async fn publish_order(&self, event: OrderEvent) -> Result<()>;
     async fn publish_stop_order(&self, event: StopOrderEvent) -> Result<()>;

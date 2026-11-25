@@ -6,6 +6,7 @@ an approval file or evidence that a candidate artifact is deployed.
 | Line | Role and status |
 |---|---|
 | Production gateway/runtime | Existing live inputs and action-scoped broker path; unchanged by this repair. |
+| Gateway v1 terminal canary | November25 local opt-in candidate in `feat/gateway-v1-terminal-20261125`: full common gateway, initially no strategy runtime, fresh isolated Redis and no command producers. New shadows connect after qualification. Not deployed; old gateways remain controls. |
 | Authenticated REST closed-M10 source | Historical isolated implementation. Its full-equality/revision rules are not the current WS contract. |
 | WS source v1/v2 | Earlier compatibility identities; do not mutate their manifests to add newer policy fields. |
 | WS source v3 | Explicit context finalization and bounded ordinary collection; unknown late history remains strict. |
@@ -33,6 +34,12 @@ Configuration templates are examples, not approved target settings. The granted
 template has no timer, Install section, automatic restart or resume. Verify real
 UIDs, source/worker ACLs, pinned scripts/binaries/configs and denied command writes
 before any target activation. No credential file belongs in this repository.
+
+The [gateway v1 canary plan](gateway-v1-terminal-canary-plan-2026-11-25.md)
+defines the next shared-gateway integration line. Existing standalone WS sources
+and their immutable admission identities are not silently upgraded or renamed.
+The [local implementation note](gateway-v1-terminal-implementation-2026-11-25.md)
+records its code/verification boundaries and remaining target gates.
 
 Read next: [repair/grant](shadow-review-repair-and-grant-2026-11-09.md),
 [late context](shadow-late-context-recovery-2026-11-08.md),

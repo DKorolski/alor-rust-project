@@ -5,6 +5,18 @@ use serde::Serialize;
 
 use alor_types::MarketState;
 
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct GatewayV1Health {
+    pub audit_rows_total: u64,
+    pub last_confirmed_label: Option<i64>,
+    pub last_terminal_label: Option<i64>,
+    pub terminal_published_total: u64,
+    pub ordinary_delayed_total: u64,
+    pub last_ordinary_delay_seconds: Option<i64>,
+    pub last_terminal_error: Option<String>,
+    pub publication_failed: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ControlPathStaleStatus {
     pub stale: bool,
@@ -50,6 +62,8 @@ pub enum ResyncMode {
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct HealthState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_v1: Option<GatewayV1Health>,
     pub stack_name: Option<String>,
     pub gateway_instance_id: Option<String>,
     pub auth_principal_fingerprint: Option<String>,

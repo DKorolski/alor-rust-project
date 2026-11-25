@@ -29,7 +29,7 @@ pub enum WsEvent {
     Raw {
         value: Value,
         generation: u64,
-        /// MD-only frames carry receipt and payload as one queue event.
+        /// Original receipt and payload travel together, including queue delays.
         received_at_utc: Option<i64>,
     },
     Conn {
@@ -172,6 +172,7 @@ pub struct WsHub;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SubscriptionScope {
     Trading,
+    TradingTerminalV1,
     MarketDataOnly,
 }
 
@@ -185,8 +186,7 @@ enum ConnectionExit {
 
 impl ConnectionExit {
     fn reconnects(self, scope: SubscriptionScope) -> bool {
-        scope == SubscriptionScope::MarketDataOnly
-            && matches!(self, Self::RemoteClose | Self::RemoteEof)
+        scope != SubscriptionScope::Trading && matches!(self, Self::RemoteClose | Self::RemoteEof)
     }
 }
 
@@ -195,7 +195,16 @@ impl WsHub {
         cfg: AlorGatewayConfig,
         token_provider: TokenProvider,
     ) -> (WsHubHandle, mpsc::Receiver<WsEvent>) {
-        Self::start_scoped(cfg, token_provider, SubscriptionScope::Trading)
+        let scope = if cfg
+            .terminal_bar
+            .as_ref()
+            .is_some_and(|policy| policy.enabled)
+        {
+            SubscriptionScope::TradingTerminalV1
+        } else {
+            SubscriptionScope::Trading
+        };
+        Self::start_scoped(cfg, token_provider, scope)
     }
 
     /// Bars/auth/reconnect only. No account subscriptions or CWS are started.
@@ -516,7 +525,7 @@ async fn connect_and_run(
                     Some(Ok(Message::Text(txt))) => {
                         let now = Utc::now().timestamp();
                         last_ws_rx_ts.store(now, Ordering::SeqCst);
-                        if scope == SubscriptionScope::Trading {
+                        if scope != SubscriptionScope::MarketDataOnly {
                             let _ = event_tx
                                 .send(WsEvent::WsRx { ts: now, generation })
                                 .await;
@@ -541,7 +550,7 @@ async fn connect_and_run(
                                 }
                                 if event_tx
                                     .send(WsEvent::Raw { value: val, generation,
-                                        received_at_utc: (scope == SubscriptionScope::MarketDataOnly).then_some(now) })
+                                        received_at_utc: Some(now) })
                                     .await
                                     .is_err()
                                 {
@@ -913,7 +922,8 @@ async fn send_and_ack(
         scope,
     )
     .await?;
-    if scope == SubscriptionScope::MarketDataOnly
+    if (scope == SubscriptionScope::MarketDataOnly
+        || scope == SubscriptionScope::TradingTerminalV1 && label == "bars")
         && ack.get("httpCode").and_then(Value::as_i64) != Some(200)
     {
         return Err(anyhow::anyhow!(
@@ -967,7 +977,7 @@ async fn read_until_guid(
             if let Message::Text(txt) = msg {
                 let now = Utc::now().timestamp();
                 last_ws_rx_ts.store(now, Ordering::SeqCst);
-                if scope == SubscriptionScope::Trading {
+                if scope != SubscriptionScope::MarketDataOnly {
                     let _ = event_tx
                         .send(WsEvent::WsRx {
                             ts: now,
@@ -981,7 +991,9 @@ async fn read_until_guid(
                         if guid_of(&val).as_deref() == Some(guid) {
                             // ALOR may stream requested history before its 200
                             // response. Preserve it without activating the guid.
-                            if scope == SubscriptionScope::MarketDataOnly
+                            if (scope == SubscriptionScope::MarketDataOnly
+                                || scope == SubscriptionScope::TradingTerminalV1
+                                    && bars_guid_map.contains_key(guid))
                                 && val.get("httpCode").is_none()
                                 && val.get("data").is_some()
                             {
@@ -1019,8 +1031,7 @@ async fn read_until_guid(
                             .send(WsEvent::Raw {
                                 value: val,
                                 generation,
-                                received_at_utc: (scope == SubscriptionScope::MarketDataOnly)
-                                    .then_some(now),
+                                received_at_utc: Some(now),
                             })
                             .await;
                     }

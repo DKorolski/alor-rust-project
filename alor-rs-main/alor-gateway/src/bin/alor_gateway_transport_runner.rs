@@ -70,6 +70,16 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let event_sink = Arc::new(RedisEventSink::new(transport.clone())?);
+    if cfg
+        .terminal_bar
+        .as_ref()
+        .is_some_and(|policy| policy.enabled)
+    {
+        event_sink.qualify_gateway_v1_canary().await?;
+        event_sink
+            .pin_gateway_v1_policy(cfg.terminal_bar.as_ref().unwrap(), &artifact_sha256()?)
+            .await?;
+    }
     let command_source = RedisCommandSource::new(transport.clone())?;
     let command_sink = Arc::new(RedisCommandSink::new(transport.clone())?);
     let idempotency_config = CommandConsumerConfig::default();
@@ -106,6 +116,22 @@ fn init_logging() {
         .with_env_filter(filter)
         .with_ansi(cfg!(debug_assertions))
         .init();
+}
+
+fn artifact_sha256() -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(std::env::current_exe()?)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn arg_value(args: &[String], key: &str) -> Option<String> {
