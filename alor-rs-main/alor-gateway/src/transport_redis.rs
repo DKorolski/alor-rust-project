@@ -58,6 +58,27 @@ impl RedisEventSink {
 
 #[async_trait]
 impl EventSink for RedisEventSink {
+    fn gateway_v1_identity(&self) -> Option<String> {
+        Some(self.config.source.clone())
+    }
+    async fn gateway_v1_audit_rows(&self) -> Result<usize> {
+        self.check_candidate_audit().await
+    }
+    async fn terminal_outcomes(&self) -> Result<Vec<crate::gateway_v1::outcome::Outcome>> {
+        self.load_terminal_outcomes().await
+    }
+    async fn record_terminal_outcome(
+        &self,
+        outcome: crate::gateway_v1::outcome::Outcome,
+    ) -> Result<()> {
+        self.append_terminal_outcome(outcome).await
+    }
+    async fn read_confirmed_bar(
+        &self,
+        label: i64,
+    ) -> Result<Option<(BarEvent, serde_json::Value)>> {
+        self.read_candidate_bar(label).await
+    }
     async fn audit_bar_observation(
         &self,
         bar: BarEvent,

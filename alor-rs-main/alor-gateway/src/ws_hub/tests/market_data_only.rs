@@ -6,7 +6,221 @@ use std::{
     task::{Context, Poll},
 };
 
+#[tokio::test]
+async fn v1_inflight_raw_send_precedes_producer_fence_without_a_separate_wsrx() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut manager = SubscriptionManager {
+        v1: Some(crate::gateway_v1::producer::Producer::new(
+            1,
+            Instant::now(),
+        )),
+        ..Default::default()
+    };
+    let producer = manager.v1.as_mut().unwrap();
+    producer.begin("owned".into(), "TEST".into(), 600, DataOrigin::HistoryGap);
+    producer.ack("owned").unwrap();
+    tx.send(WsEvent::Ignored {
+        symbol: None,
+        reason: IgnoredReason::JsonParseError,
+        generation: 1,
+    })
+    .await
+    .unwrap();
+    let owner = tokio::spawn(async move {
+        let map = HashMap::from([("owned".into(), "TEST".into())]);
+        send_raw_event(
+            &mut manager,
+            &tx,
+            serde_json::json!({"guid":"owned","data":{"symbol":"TEST","time":600,"close":101.}}),
+            &map,
+            1,
+            Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+        let fence = manager
+            .v1
+            .as_ref()
+            .unwrap()
+            .fence(Utc::now().timestamp())
+            .unwrap();
+        tx.send(WsEvent::V1(Box::new(fence))).await.unwrap();
+    });
+    tokio::task::yield_now().await;
+    assert!(matches!(rx.recv().await, Some(WsEvent::Ignored { .. })));
+    let Some(WsEvent::V1(frame)) = rx.recv().await else {
+        panic!("receipt and raw must be atomic")
+    };
+    let crate::gateway_v1::MdEvent::Frame { receipt, value, .. } = *frame else {
+        panic!("fence overtook raw")
+    };
+    assert_eq!(value["data"]["close"], 101.);
+    let Some(WsEvent::V1(fence)) = rx.recv().await else {
+        panic!("producer fence missing")
+    };
+    let crate::gateway_v1::MdEvent::Fence {
+        through_sequence, ..
+    } = *fence
+    else {
+        panic!("unexpected event")
+    };
+    assert_eq!(through_sequence, receipt.sequence);
+    owner.await.unwrap();
+}
+
+#[test]
+fn v1_epoch_resets_ack_and_recent_history_never_becomes_live_by_age() {
+    use crate::gateway_v1::{MdEvent, Provenance};
+    let mut producer = crate::gateway_v1::producer::Producer::new(7, Instant::now());
+    let MdEvent::Started {
+        subscription: first,
+        ..
+    } = producer.begin("first".into(), "TEST".into(), 600, DataOrigin::HistoryGap)
+    else {
+        panic!()
+    };
+    producer.ack("first").unwrap();
+    let label = first.started_at_utc / 600 * 600;
+    let MdEvent::Frame { receipt, .. } = producer
+        .frame(
+            serde_json::json!({"data":{"time":label}}),
+            true,
+            first.started_at_utc,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(receipt.provenance, Provenance::Recovery);
+    producer.begin("second".into(), "TEST".into(), 600, DataOrigin::HistoryGap);
+    assert!(producer.ack("first").is_err());
+    let MdEvent::Frame { receipt, .. } = producer
+        .frame(
+            serde_json::json!({"data":{"time":label+600}}),
+            true,
+            label + 601,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(receipt.provenance, Provenance::Recovery);
+    assert_eq!(receipt.subscription.generation, 7);
+    assert_eq!(receipt.subscription.epoch, 2);
+    producer.ack("second").unwrap();
+    let MdEvent::Frame { receipt, .. } = producer
+        .frame(
+            serde_json::json!({"data":{"time":label+600}}),
+            true,
+            label + 601,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(receipt.provenance, Provenance::Forward);
+}
+
 type Reply = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+#[tokio::test]
+async fn v1_confirmed_md_fence_is_not_blocked_by_pending_account_ack() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut manager = SubscriptionManager {
+        v1: Some(crate::gateway_v1::producer::Producer::new(
+            1,
+            Instant::now(),
+        )),
+        ..Default::default()
+    };
+    manager
+        .v1
+        .as_mut()
+        .unwrap()
+        .begin("bars".into(), "TEST".into(), 600, DataOrigin::HistoryGap);
+    manager.v1.as_mut().unwrap().ack("bars").unwrap();
+    let mut stream = futures_util::stream::pending::<Reply>();
+    let map = HashMap::from([("bars".into(), "TEST".into())]);
+    let last = Arc::new(AtomicI64::new(Utc::now().timestamp()));
+    assert!(
+        read_until_guid(
+            &mut stream,
+            "pending-account",
+            Duration::from_millis(50),
+            &tx,
+            &map,
+            &mut manager,
+            &last,
+            1,
+            SubscriptionScope::TradingTerminalV1
+        )
+        .await
+        .is_err()
+    );
+    assert!(matches!(rx.try_recv(),Ok(WsEvent::V1(event))
+        if matches!(*event,crate::gateway_v1::MdEvent::Fence {..})));
+}
+
+#[test]
+fn v1_closed_unseen_label_is_ambiguous_and_forming_witness_is_epoch_scoped() {
+    use crate::gateway_v1::{MdEvent, Provenance};
+    let mut producer = crate::gateway_v1::producer::Producer::new(1, Instant::now());
+    let MdEvent::Started { subscription, .. } =
+        producer.begin("a".into(), "TEST".into(), 600, DataOrigin::HistoryGap)
+    else {
+        panic!()
+    };
+    producer.ack("a").unwrap();
+    let start = subscription.started_at_utc / 600 * 600;
+    let closed = start + 600;
+    let MdEvent::Frame { receipt, .. } = producer
+        .frame(
+            serde_json::json!({"data":{"time":closed}}),
+            true,
+            closed + 601,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(receipt.provenance, Provenance::Ambiguous);
+    let forming = closed + 600;
+    let MdEvent::Frame { receipt, .. } = producer
+        .frame(
+            serde_json::json!({"data":{"time":forming.to_string()}}),
+            true,
+            forming + 1,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(receipt.provenance, Provenance::Forward);
+    let MdEvent::Frame { receipt, .. } = producer
+        .frame(
+            serde_json::json!({"data":{"time":forming}}),
+            true,
+            forming + 605,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(receipt.provenance, Provenance::Forward);
+    producer.begin("b".into(), "TEST".into(), 600, DataOrigin::HistoryGap);
+    producer.ack("b").unwrap();
+    let MdEvent::Frame { receipt, .. } = producer
+        .frame(
+            serde_json::json!({"data":{"time":forming}}),
+            true,
+            forming + 606,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(receipt.provenance, Provenance::Ambiguous);
+}
 
 #[test]
 fn remote_termination_recovers_in_md_and_v1_but_preserves_legacy_trading_behavior() {
@@ -370,7 +584,7 @@ async fn history_before_status(scope: SubscriptionScope) {
             Duration::from_millis(100),
             &events,
             &map,
-            &manager,
+            &mut manager,
             &last,
             1,
             scope,

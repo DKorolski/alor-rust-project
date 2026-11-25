@@ -62,3 +62,9 @@ max_clock_step_seconds = 5
 [terminal_bar.symbols.USDRUBF]
 weekday_end = "23:50:00"
 # Add weekend_end / date overrides only after calendar review for this instrument.
+
+# Required-slot contract for source qualification, not a model/session retune.
+# Target review must account for real breaks and any legitimately omitted slots.
+[gateway_v1_coverage]
+weekday = [{ start = "07:00:00", end = "23:50:00" }]
+weekend = []

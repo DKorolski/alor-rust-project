@@ -1,7 +1,9 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Duration};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -11,6 +13,9 @@ use super::{
     parse_stop_order, parse_trade, publication::Publication,
 };
 use crate::{
+    gateway_v1::{
+        Coverage, CoveragePolicy, MdEvent, Provenance, Receipt, RecoveryEvidence, local_date,
+    },
     models::{BarEvent, DataOrigin},
     terminal_bar::{Clock, FeedEvidence, TerminalFinalizer, TerminalPolicy},
 };
@@ -20,232 +25,405 @@ struct Buffered {
     bar: BarEvent,
     first: i64,
     last: i64,
-    generation: u64,
+    receipt: Receipt,
     proposed: bool,
 }
 
 struct State {
     policy: TerminalPolicy,
+    coverage_policy: CoveragePolicy,
+    coverage: Coverage,
     core: TerminalFinalizer,
     feed: Option<FeedEvidence>,
     current: HashMap<String, Buffered>,
-    cutoff: Option<i64>,
-    origin: DataOrigin,
+    closed: BTreeMap<i64, Buffered>,
     publication: Arc<Publication>,
-    terminal_error: Option<(i64, String)>,
 }
 
 impl State {
-    fn new(policy: TerminalPolicy, publication: Arc<Publication>) -> Result<Self> {
+    fn new(
+        policy: TerminalPolicy,
+        coverage_policy: CoveragePolicy,
+        publication: Arc<Publication>,
+    ) -> Result<Self> {
+        coverage_policy.validate()?;
         Ok(Self {
             core: TerminalFinalizer::new(policy.clone())?,
             policy,
-            publication,
+            coverage_policy,
+            coverage: Coverage::new(),
             feed: None,
             current: HashMap::new(),
-            cutoff: None,
-            origin: DataOrigin::History,
-            terminal_error: None,
+            closed: BTreeMap::new(),
+            publication,
         })
     }
 
-    fn feed(&mut self, feed: FeedEvidence, clock: Clock) -> Result<()> {
-        if self
-            .feed
-            .is_some_and(|old| feed.generation < old.generation)
-        {
-            return Ok(());
-        }
-        if self
-            .feed
-            .is_none_or(|old| old.generation != feed.generation)
-            || !feed.connected
-        {
-            self.current.clear();
-        }
+    fn recovery(&self, through: i64) -> Result<RecoveryEvidence> {
+        let evidence = self.coverage.evidence(
+            &self.coverage_policy,
+            &self.policy,
+            self.policy.symbols.keys().next().unwrap(),
+            through,
+            !self.publication.pending_before(through),
+        )?;
+        let mut health = self.publication.health.write();
+        let status = health.gateway_v1.as_mut().unwrap();
+        status.md_recovery_complete = evidence.md_recovery_complete;
+        status.recovery_range_truncated = evidence.range_truncated;
+        status.missing_required_count =
+            evidence.missing_labels.len() + evidence.irreversible_missing_labels.len();
+        status.missing_required_sample = evidence
+            .missing_labels
+            .iter()
+            .chain(&evidence.irreversible_missing_labels)
+            .copied()
+            .take(64)
+            .collect();
+        Ok(evidence)
+    }
+
+    fn update_feed(&mut self, clock: Clock, last_rx: i64, through: i64) -> Result<()> {
+        let recovery = self.recovery(through)?;
+        let feed = FeedEvidence {
+            generation: recovery.generation,
+            connected: self.coverage.connected,
+            subscribed: self.coverage.acked,
+            gap_resolved: recovery.md_recovery_complete && recovery.publication_queue_drained,
+            last_rx_utc: last_rx,
+        };
         self.core.update_feed(feed, clock)?;
         self.feed = Some(feed);
         Ok(())
     }
 
-    async fn emit(
-        &self,
-        bar: BarEvent,
-        mut evidence: Value,
+    async fn event(
+        &mut self,
+        event: MdEvent,
         tx: &mpsc::Sender<BarEvent>,
+        accounts: &AccountSenders,
     ) -> Result<()> {
-        if bar.origin == DataOrigin::Live
-            && local_date(bar.close_time_utc)? >= self.policy.first_live_session
-            && self.policy.symbols[&bar.symbol].terminal_label(local_date(bar.close_time_utc)?)
-                == Some(bar.close_time_utc)
-        {
-            evidence["publication_deadline_utc"] =
-                json!(bar.close_time_utc + 600 + self.policy.max_lateness_seconds);
-        }
-        if self.publication.stage(&bar, evidence)? {
-            tx.send(bar)
-                .await
-                .context("gateway_v1 bar consumer stopped")?;
+        match event {
+            MdEvent::Started {
+                subscription,
+                clock,
+            } => {
+                if self.coverage.subscription.as_ref().is_some_and(|old| {
+                    (old.generation, old.epoch) >= (subscription.generation, subscription.epoch)
+                }) {
+                    return Ok(());
+                }
+                self.current.clear();
+                self.closed.clear();
+                let head = self.publication.confirmed();
+                self.coverage
+                    .seen
+                    .retain(|label| head.is_some_and(|head| *label <= head));
+                self.coverage.start(subscription, head)?;
+                if let Some(head) = head {
+                    self.coverage.seen.insert(head);
+                }
+                self.update_feed(clock, clock.utc, clock.utc.div_euclid(600) * 600 - 600)?;
+            }
+            MdEvent::Ack {
+                subscription,
+                clock,
+            } => {
+                if !self.coverage.matches(&subscription) {
+                    return Ok(());
+                }
+                self.coverage.acked = true;
+                self.update_feed(clock, clock.utc, clock.utc.div_euclid(600) * 600 - 600)?;
+            }
+            MdEvent::Disconnected { generation } => {
+                if self
+                    .coverage
+                    .subscription
+                    .as_ref()
+                    .is_none_or(|old| generation >= old.generation)
+                {
+                    self.coverage.acked = false;
+                    self.coverage.connected = false;
+                    self.current.clear();
+                    self.closed.clear();
+                }
+            }
+            MdEvent::Frame {
+                value,
+                receipt,
+                clock,
+            } => {
+                if !self.coverage.matches(&receipt.subscription) {
+                    return Ok(());
+                }
+                ensure!(
+                    receipt.sequence == self.coverage.last_sequence + 1,
+                    "V1 producer sequence gap"
+                );
+                self.coverage.last_sequence = receipt.sequence;
+                self.update_feed(
+                    clock,
+                    receipt.received_at_utc,
+                    clock.utc.div_euclid(600) * 600 - 600,
+                )?;
+                if value
+                    .get("httpCode")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|code| matches!(code, 401 | 403))
+                {
+                    accounts.send(&value).await;
+                    return Ok(());
+                }
+                if receipt.is_bar {
+                    for mut bar in parse_bars(&value, None, DataOrigin::Live) {
+                        bar.origin = receipt.provenance.origin();
+                        self.accept_bar(bar, receipt.clone(), clock, tx).await?;
+                    }
+                } else {
+                    accounts.send(&value).await;
+                }
+            }
+            MdEvent::Fence {
+                subscription,
+                through_sequence,
+                last_rx_utc,
+                clock,
+            } => {
+                if !self.coverage.matches(&subscription) {
+                    return Ok(());
+                }
+                ensure!(
+                    through_sequence == self.coverage.last_sequence,
+                    "V1 fence before in-flight receipt processed"
+                );
+                self.update_feed(clock, last_rx_utc, clock.utc.div_euclid(600) * 600 - 600)?;
+                self.flush(clock, tx).await?;
+                self.tick(clock, tx).await?;
+            }
         }
         Ok(())
     }
 
-    async fn bar(
+    async fn emit(
+        &self,
+        buffer: &Buffered,
+        clock: Clock,
+        kind: &str,
+        tx: &mpsc::Sender<BarEvent>,
+    ) -> Result<()> {
+        let bar = &buffer.bar;
+        let day = local_date(bar.close_time_utc)?;
+        let recovery = self.recovery(bar.close_time_utc)?;
+        let terminal = self.policy.symbols[&bar.symbol].terminal_label(day)
+            == Some(bar.close_time_utc)
+            && day >= self.policy.first_live_session;
+        let forward = buffer.receipt.provenance == Provenance::Forward
+            && self.coverage.matches(&buffer.receipt.subscription)
+            && self.coverage.connected
+            && self.coverage.acked
+            && recovery.md_recovery_complete;
+        let mut evidence = json!({"md_contract":"gateway_v1_r1","kind":kind,"receipt":buffer.receipt,
+            "terminal_policy_sha256":crate::gateway_v1::digest(&self.policy)?,
+            "coverage_policy_sha256":crate::gateway_v1::digest(&self.coverage_policy)?,
+            "first_received_at_utc":buffer.first,"last_received_at_utc":buffer.last,
+            "observation_cutoff_utc":clock.utc,"recovery":recovery,
+            "forward_terminal":terminal && forward,"terminal":terminal});
+        if terminal {
+            evidence["publication_deadline_utc"] =
+                json!(bar.close_time_utc + 600 + self.policy.max_lateness_seconds);
+        }
+        if self.publication.stage(bar, evidence).await? {
+            tx.send(bar.clone())
+                .await
+                .context("V1 bar consumer stopped")?;
+        }
+        Ok(())
+    }
+
+    async fn accept_bar(
         &mut self,
         bar: BarEvent,
-        received: i64,
+        receipt: Receipt,
+        clock: Clock,
         tx: &mpsc::Sender<BarEvent>,
     ) -> Result<()> {
         ensure!(
-            bar.close_time_utc <= received && bar.v.is_finite() && bar.l > 0.,
-            "future gateway_v1 bar receipt"
+            self.policy.symbols.contains_key(&bar.symbol),
+            "V1 wrong instrument"
         );
         if bar.close_time_utc <= 0
             || bar.close_time_utc % 600 != 0
+            || bar.close_time_utc > receipt.received_at_utc
             || ![bar.o, bar.h, bar.l, bar.c, bar.v]
                 .iter()
-                .all(|x| x.is_finite())
+                .all(|v| v.is_finite())
             || bar.l <= 0.
             || bar.v < 0.
             || bar.h < bar.o.max(bar.c)
             || bar.l > bar.o.min(bar.c)
         {
             warn!(
-                symbol = bar.symbol,
                 label = bar.close_time_utc,
-                "gateway_v1 invalid raw candle update; not accepted"
+                "V1 invalid raw OHLCV; coverage not advanced"
             );
             if self
-                .current
-                .get(&bar.symbol)
-                .is_some_and(|old| old.bar.close_time_utc == bar.close_time_utc)
+                .publication
+                .confirmed()
+                .is_none_or(|head| bar.close_time_utc > head)
             {
-                self.current.remove(&bar.symbol);
+                self.coverage.seen.remove(&bar.close_time_utc);
+                if self
+                    .current
+                    .get(&bar.symbol)
+                    .is_some_and(|old| old.bar.close_time_utc == bar.close_time_utc)
+                {
+                    self.current.remove(&bar.symbol);
+                }
             }
             return Ok(());
         }
-        let generation = self.feed.context("gateway_v1 feed missing")?.generation;
+        let already_seen = self.coverage.seen.contains(&bar.close_time_utc);
+        self.coverage.seen.insert(bar.close_time_utc);
         if self
             .publication
             .confirmed()
-            .is_some_and(|last| bar.close_time_utc <= last)
+            .is_some_and(|head| bar.close_time_utc <= head)
         {
-            self.publication.audit(bar, received, generation).await?;
-            return Ok(());
-        }
-        if bar.origin != DataOrigin::Live {
-            return self
-                .emit(
+            if !already_seen
+                && !self
+                    .publication
+                    .canonical_exists(bar.close_time_utc)
+                    .await?
+            {
+                self.coverage.irreversible.insert(bar.close_time_utc);
+            }
+            self.publication
+                .audit(
                     bar,
-                    json!({"kind":"history","received_at_utc":received,"generation":generation}),
-                    tx,
-                )
-                .await;
-        }
-        if let Some(old) = self.current.get(&bar.symbol).cloned() {
-            if bar.close_time_utc < old.bar.close_time_utc {
-                self.publication.audit(bar, received, generation).await?;
-                return Ok(());
-            }
-            if bar.close_time_utc == old.bar.close_time_utc {
-                if !old.proposed {
-                    ensure!(received >= old.last, "gateway_v1 receipt clock reversed");
-                    self.current.insert(
-                        bar.symbol.clone(),
-                        Buffered {
-                            bar,
-                            last: received,
-                            ..old
-                        },
-                    );
-                } else {
-                    self.publication.audit(bar, received, generation).await?;
-                }
-                return Ok(());
-            }
-            if !old.proposed && local_date(old.bar.close_time_utc)? == local_date(received)? {
-                let delay = received - old.bar.close_time_utc - 600;
-                let terminal = local_date(old.bar.close_time_utc)?
-                    >= self.policy.first_live_session
-                    && self.policy.symbols[&old.bar.symbol]
-                        .terminal_label(local_date(old.bar.close_time_utc)?)
-                        == Some(old.bar.close_time_utc);
-                if terminal && delay > self.policy.max_lateness_seconds {
-                    self.terminal_error(old.bar.close_time_utc, "terminal_bar_outside_deadline");
-                    self.publication
-                        .audit(old.bar, received, generation)
-                        .await?;
-                    self.current.insert(
-                        bar.symbol.clone(),
-                        Buffered {
-                            bar,
-                            first: received,
-                            last: received,
-                            generation,
-                            proposed: false,
-                        },
-                    );
-                    return Ok(());
-                }
-                if delay > self.policy.max_lateness_seconds {
-                    let mut health = self.publication.health.write();
-                    let status = health.gateway_v1.as_mut().unwrap();
-                    status.ordinary_delayed_total += 1;
-                    status.last_ordinary_delay_seconds = Some(delay);
-                    info!(
-                        symbol = old.bar.symbol,
-                        label = old.bar.close_time_utc,
-                        received_at_utc = received,
-                        lateness_seconds = delay,
-                        "gateway_v1 ordinary bar delayed; collection continues"
-                    );
-                }
-                self.emit(
-                    old.bar.clone(),
-                    json!({"kind":"next_timestamp","generation":generation,
-                    "terminal":terminal,
-                    "first_received_at_utc":old.first,"last_received_at_utc":old.last,
-                    "observation_cutoff_utc":received,"next_label_utc":bar.close_time_utc}),
-                    tx,
+                    receipt.received_at_utc,
+                    receipt.subscription.generation,
                 )
                 .await?;
+            return Ok(());
+        }
+        let symbol = bar.symbol.clone();
+        let mut buffer = Buffered {
+            first: receipt.received_at_utc,
+            last: receipt.received_at_utc,
+            bar,
+            receipt,
+            proposed: false,
+        };
+        if let Some(old) = self.current.get(&symbol).cloned() {
+            if buffer.bar.close_time_utc == old.bar.close_time_utc {
+                if old.proposed {
+                    self.publication
+                        .audit(
+                            buffer.bar,
+                            buffer.last,
+                            buffer.receipt.subscription.generation,
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                buffer.first = old.first;
+            } else if buffer.bar.close_time_utc > old.bar.close_time_utc {
+                if !old.proposed {
+                    self.queue_closed(old);
+                }
+            } else {
+                if buffer.bar.close_time_utc + 600 <= clock.utc {
+                    self.queue_closed(buffer);
+                    self.flush(clock, tx).await?;
+                }
+                return Ok(());
             }
         }
-        self.current.insert(
-            bar.symbol.clone(),
-            Buffered {
-                bar,
-                first: received,
-                last: received,
-                generation,
-                proposed: false,
-            },
-        );
+        if buffer.bar.origin != DataOrigin::Live && buffer.bar.close_time_utc + 600 <= clock.utc {
+            self.queue_closed(buffer);
+        } else {
+            self.current.insert(symbol, buffer);
+        }
+        ensure!(self.closed.len() <= 4096, "V1 recovery buffer budget");
+        self.flush(clock, tx).await
+    }
+
+    fn queue_closed(&mut self, mut buffer: Buffered) {
+        if let Some(old) = self.closed.get(&buffer.bar.close_time_utc) {
+            buffer.first = old.first.min(buffer.first);
+        }
+        self.closed.insert(buffer.bar.close_time_utc, buffer);
+    }
+
+    async fn flush(&mut self, clock: Clock, tx: &mpsc::Sender<BarEvent>) -> Result<()> {
+        if !self.coverage.connected || !self.coverage.acked {
+            return Ok(());
+        }
+        while let Some((&label, buffer)) = self.closed.first_key_value() {
+            let recovery = self.recovery(label)?;
+            let day = local_date(label)?;
+            let terminal = self.policy.symbols[&buffer.bar.symbol].terminal_label(day);
+            let before_deadline =
+                terminal.is_some_and(|t| clock.utc <= t + 600 + self.policy.max_lateness_seconds);
+            let current_gap = recovery
+                .missing_labels
+                .iter()
+                .chain(&recovery.irreversible_missing_labels)
+                .any(|missing| local_date(*missing).ok() == Some(day));
+            if day >= self.policy.first_live_session
+                && before_deadline
+                && (!self.coverage.acked
+                    || (!recovery.md_recovery_complete && current_gap)
+                    || (terminal == Some(label) && !recovery.publication_queue_drained))
+            {
+                break;
+            }
+            if !recovery.md_recovery_complete {
+                self.coverage.irreversible.extend(
+                    recovery
+                        .missing_labels
+                        .iter()
+                        .filter(|missing| **missing < label),
+                );
+            }
+            let buffer = buffer.clone();
+            let delay = clock.utc - label - 600;
+            if terminal != Some(label) && delay > self.policy.max_lateness_seconds {
+                let mut health = self.publication.health.write();
+                let status = health.gateway_v1.as_mut().unwrap();
+                status.ordinary_delayed_total += 1;
+                status.last_ordinary_delay_seconds = Some(delay);
+                info!(
+                    label,
+                    lateness_seconds = delay,
+                    "V1 ordinary delay; collection continues"
+                );
+            }
+            self.emit(&buffer, clock, "next_timestamp_or_closed_history", tx)
+                .await?;
+            self.closed.remove(&label);
+        }
         Ok(())
     }
 
     async fn tick(&mut self, clock: Clock, tx: &mpsc::Sender<BarEvent>) -> Result<()> {
         let day = local_date(clock.utc)?;
+        self.publication.select_day(day)?;
+        if day < self.policy.first_live_session {
+            return Ok(());
+        }
         for (symbol, calendar) in self.policy.symbols.clone() {
             let Some(label) = calendar.terminal_label(day) else {
                 continue;
             };
-            if day < self.policy.first_live_session
-                || clock.utc < label + 600 + self.policy.grace_seconds
-            {
+            let deadline = label + 600 + self.policy.max_lateness_seconds;
+            if !self.coverage.connected || !self.coverage.acked {
+                self.publication
+                    .observe_deadline(label, deadline, clock.utc)
+                    .await?;
                 continue;
             }
-            if self
-                .publication
-                .confirmed()
-                .is_some_and(|last| last >= label)
-            {
-                continue;
-            }
-            if self.publication.pending(label) {
-                if clock.utc > label + 600 + self.policy.max_lateness_seconds {
-                    self.terminal_error(label, "terminal_publication_unresolved_after_deadline");
-                }
+            if clock.utc < label + 600 + self.policy.grace_seconds {
                 continue;
             }
             let Some(buffer) = self
@@ -254,136 +432,118 @@ impl State {
                 .cloned()
                 .filter(|b| b.bar.close_time_utc == label)
             else {
-                if clock.utc > label + 600 + self.policy.max_lateness_seconds {
-                    self.terminal_error(label, "terminal_candle_missing");
-                }
+                self.publication
+                    .observe_deadline(label, deadline, clock.utc)
+                    .await?;
                 continue;
             };
-            if buffer.proposed {
+            if buffer.proposed
+                || self.publication.pending(label)
+                || self
+                    .publication
+                    .confirmed()
+                    .is_some_and(|head| head >= label)
+            {
+                self.publication
+                    .observe_deadline(label, deadline, clock.utc)
+                    .await?;
                 continue;
             }
-            // Full Trading readiness also needs CWS/account snapshots. Terminal
-            // eligibility uses the drained MD prefix, not those unrelated gates.
-            let mut feed = self.feed.context("gateway_v1 terminal feed missing")?;
-            feed.gap_resolved =
-                !self.publication.pending_before(label) && buffer.generation == feed.generation;
-            self.core.update_feed(feed, clock)?;
-            match self.core.propose_gateway_terminal(
-                &buffer.bar,
-                buffer.first,
-                buffer.last,
-                buffer.generation,
-                clock,
-            ) {
-                Ok(Some(release)) => {
-                    self.emit(
-                        buffer.bar.clone(),
-                        json!({"kind":"session_boundary_ws","release":release}),
-                        tx,
-                    )
-                    .await?;
-                    self.current.get_mut(&symbol).unwrap().proposed = true;
+            let recovery = self.recovery(label)?;
+            if clock.utc <= deadline {
+                if !recovery.md_recovery_complete || !recovery.publication_queue_drained {
+                    continue;
                 }
-                Ok(None) => {}
-                Err(error) => self.terminal_error(label, &format!("{error:#}")),
+                let mut feed = self.feed.context("V1 terminal feed missing")?;
+                feed.gap_resolved =
+                    recovery.md_recovery_complete && recovery.publication_queue_drained;
+                self.core.update_feed(feed, clock)?;
+                if buffer.bar.origin == DataOrigin::Live {
+                    if !matches!(
+                        self.core.propose_gateway_terminal(
+                            &buffer.bar,
+                            buffer.first,
+                            buffer.last,
+                            buffer.receipt.subscription.generation,
+                            clock
+                        ),
+                        Ok(Some(_))
+                    ) {
+                        continue;
+                    }
+                } else if !feed.connected
+                    || !feed.subscribed
+                    || clock.utc - feed.last_rx_utc > self.policy.max_heartbeat_age_seconds
+                {
+                    continue;
+                }
             }
+            self.emit(&buffer, clock, "session_boundary_ws", tx).await?;
+            self.current.get_mut(&symbol).unwrap().proposed = true;
+            self.publication
+                .observe_deadline(label, deadline, clock.utc)
+                .await?;
         }
         Ok(())
     }
-
-    fn terminal_error(&mut self, label: i64, reason: &str) {
-        let entry = (label, reason.to_string());
-        if self.terminal_error.as_ref() != Some(&entry) {
-            warn!(
-                label,
-                reason, "gateway_v1 terminal release withheld; no synthetic bar"
-            );
-            self.publication
-                .health
-                .write()
-                .gateway_v1
-                .as_mut()
-                .unwrap()
-                .last_terminal_error = Some(reason.to_string());
-            self.terminal_error = Some(entry);
-        }
-    }
 }
 
-fn local_date(ts: i64) -> Result<chrono::NaiveDate> {
-    Ok(DateTime::from_timestamp(ts, 0)
-        .context("invalid gateway clock")?
-        .naive_utc()
-        .checked_add_signed(Duration::hours(3))
-        .context("gateway date overflow")?
-        .date())
+struct AccountSenders {
+    positions: mpsc::Sender<crate::models::PositionEvent>,
+    orders: mpsc::Sender<crate::models::OrderEvent>,
+    stops: mpsc::Sender<crate::models::StopOrderEvent>,
+    trades: mpsc::Sender<crate::models::TradeEvent>,
+    control: mpsc::Sender<RouterControl>,
+}
+impl AccountSenders {
+    async fn send(&self, value: &Value) {
+        if let Some(code) = value
+            .get("httpCode")
+            .and_then(Value::as_i64)
+            .filter(|code| matches!(code, 401 | 403))
+        {
+            let _ = self.control.send(RouterControl::AuthError(code)).await;
+        } else if let Some(trade) = parse_trade(value) {
+            let _ = self.trades.send(trade).await;
+        } else if let Some(position) = parse_position(value) {
+            let _ = self.positions.send(position).await;
+        } else if let Some(stop) = parse_stop_order(value) {
+            let _ = self.stops.send(stop).await;
+        } else if let Some(order) = parse_order(value) {
+            let _ = self.orders.send(order).await;
+        }
+    }
 }
 
 impl Router {
     pub async fn start_gateway_v1(
         policy: TerminalPolicy,
+        coverage: CoveragePolicy,
         publication: Arc<Publication>,
     ) -> Result<(mpsc::Sender<RouterCommand>, RouterStreams)> {
-        let mut state = State::new(policy, publication.clone())?;
+        let mut state = State::new(policy, coverage, publication.clone())?;
         let (cmd_tx, mut cmd_rx) = mpsc::channel(1024);
         let (bars_tx, bars_rx) = mpsc::channel(1024);
-        let (positions_tx, positions_rx) = mpsc::channel(1024);
-        let (orders_tx, orders_rx) = mpsc::channel(1024);
-        let (stop_orders_tx, stop_orders_rx) = mpsc::channel(1024);
-        let (trades_tx, trades_rx) = mpsc::channel(1024);
-        let (control_tx, control_rx) = mpsc::channel(32);
+        let (positions, positions_rx) = mpsc::channel(1024);
+        let (orders, orders_rx) = mpsc::channel(1024);
+        let (stops, stop_orders_rx) = mpsc::channel(1024);
+        let (trades, trades_rx) = mpsc::channel(1024);
+        let (control, control_rx) = mpsc::channel::<RouterControl>(32);
+        let accounts = AccountSenders {
+            positions,
+            orders,
+            stops,
+            trades,
+            control,
+        };
         let owner = publication.clone();
         tokio::spawn(async move {
             while let Some(command) = cmd_rx.recv().await {
-                let result = async {
-                    match command {
-                        RouterCommand::GatewayFeed { feed, clock } => state.feed(feed, clock)?,
-                        RouterCommand::GatewayDrained { clock } => {
-                            state.tick(clock, &bars_tx).await?
-                        }
-                        RouterCommand::UpdateSubscribeWallclock {
-                            wallclock_ts,
-                            history_origin,
-                        } => {
-                            state.cutoff = Some(wallclock_ts - 1200);
-                            state.origin = history_origin;
-                        }
-                        RouterCommand::GatewayFrame {
-                            value,
-                            generation,
-                            received_at_utc,
-                        } => {
-                            if state.feed.is_none_or(|feed| feed.generation != generation) {
-                                return Ok(());
-                            }
-                            if let Some(code) = value.get("httpCode").and_then(Value::as_i64) {
-                                if matches!(code, 401 | 403) {
-                                    let _ = control_tx.send(RouterControl::AuthError(code)).await;
-                                }
-                                return Ok(());
-                            }
-                            let bars = parse_bars(&value, state.cutoff, state.origin);
-                            if !bars.is_empty() {
-                                for bar in bars {
-                                    state.bar(bar, received_at_utc, &bars_tx).await?;
-                                }
-                            } else if let Some(trade) = parse_trade(&value) {
-                                let _ = trades_tx.send(trade).await;
-                            } else if let Some(position) = parse_position(&value) {
-                                let _ = positions_tx.send(position).await;
-                            } else if let Some(stop) = parse_stop_order(&value) {
-                                let _ = stop_orders_tx.send(stop).await;
-                            } else if let Some(order) = parse_order(&value) {
-                                let _ = orders_tx.send(order).await;
-                            }
-                        }
-                    }
-                    Ok::<(), anyhow::Error>(())
-                }
-                .await;
-                if let Err(error) = result {
-                    owner.fail("gateway_v1_router_fault");
-                    warn!(error=%format!("{error:#}"),"gateway_v1 router failed; operator review required");
+                if let RouterCommand::V1(event) = command
+                    && let Err(error) = state.event(event, &bars_tx, &accounts).await
+                {
+                    owner.fail("gateway_v1_router_integrity_fault");
+                    warn!(error=%format!("{error:#}"),"V1 router integrity failure; preserve evidence");
                     break;
                 }
             }

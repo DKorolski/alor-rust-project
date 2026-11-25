@@ -4,6 +4,7 @@ pub mod config;
 pub mod cws_client;
 pub mod data_quality;
 pub mod gateway_events;
+pub mod gateway_v1;
 pub mod health;
 pub mod health_server;
 pub mod md_source;

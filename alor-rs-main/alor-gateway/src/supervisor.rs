@@ -116,13 +116,17 @@ fn check_terminal_deadline(
     if local.date() < policy.first_live_session {
         return;
     }
+    if status.current_session_date != Some(local.date()) {
+        status.current_session_date = Some(local.date());
+        status.last_terminal_error = None;
+        status.terminal_status = None;
+    }
     for calendar in policy.symbols.values() {
         let Some(label) = calendar.terminal_label(local.date()) else {
             continue;
         };
         if now > label + 600 + policy.max_lateness_seconds
-            && status.last_terminal_label != Some(label)
-            && status.last_confirmed_label != Some(label)
+            && !status.terminal_history.contains_key(&local.date())
             && status.last_terminal_error.is_none()
         {
             status.last_terminal_error = Some("terminal_not_confirmed_by_deadline".into());
@@ -323,7 +327,16 @@ impl Supervisor {
             None
         };
         let terminal_enabled = confirmed_publication.is_some();
-        let clock_epoch = Instant::now();
+        let coverage_policy = if terminal_enabled {
+            let policy = cfg
+                .gateway_v1_coverage
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("V1 requires explicit reviewed coverage policy"))?;
+            policy.validate()?;
+            Some(policy)
+        } else {
+            None
+        };
         if !derived.skip_history_effective {
             debug!(
                 from_ts = cfg.from_ts,
@@ -371,7 +384,12 @@ impl Supervisor {
         let (phase_tx, phase_rx) = watch::channel(initial_phase);
 
         let (router_cmd_tx, streams) = if let Some(policy) = terminal_policy {
-            Router::start_gateway_v1(policy, confirmed_publication.clone().unwrap()).await?
+            Router::start_gateway_v1(
+                policy,
+                coverage_policy.unwrap(),
+                confirmed_publication.clone().unwrap(),
+            )
+            .await?
         } else {
             Router::start(raw_rx, cfg.tf_sec)
         };
@@ -406,30 +424,18 @@ impl Supervisor {
             let pending_acks = pending_acks.clone();
             async move {
                 let mut current_generation: u64 = 0;
-                let mut bars_acked = false;
-                let mut terminal_tick = tokio::time::interval(Duration::from_secs(1));
-                loop {
-                    let event = tokio::select! {
-                        biased;
-                        event = ws_events.recv() => match event {Some(event) => event,None => break},
-                        _ = terminal_tick.tick(), if terminal_enabled => {
-                            // Only the WS event owner can attest this queue prefix.
-                            if current_generation > 0 && ws_events.is_empty() {
-                                let clock = crate::terminal_bar::Clock {utc:Utc::now().timestamp(),monotonic_ms:clock_epoch.elapsed().as_millis() as u64};
-                                let feed = {
-                                    let health = health.read();
-                                    crate::terminal_bar::FeedEvidence {generation:current_generation,
-                                        connected:health.ws_connected,subscribed:bars_acked,
-                                        gap_resolved:*phase_tx.borrow()==GatewayPhase::LiveReady,
-                                        last_rx_utc:health.ws_last_rx_ts}
-                                };
-                                let _ = router_cmd_tx.send(RouterCommand::GatewayFeed {feed,clock}).await;
-                                let _ = router_cmd_tx.send(RouterCommand::GatewayDrained {clock}).await;
-                            }
-                            continue;
-                        }
-                    };
+                while let Some(event) = ws_events.recv().await {
                     match event {
+                        WsEvent::V1(event) => {
+                            if let crate::gateway_v1::MdEvent::Frame { receipt, .. } = &*event
+                                && receipt.subscription.generation == current_generation
+                            {
+                                health.write().ws_last_rx_ts = receipt.received_at_utc;
+                            }
+                            if terminal_enabled {
+                                let _ = router_cmd_tx.send(RouterCommand::V1(*event)).await;
+                            }
+                        }
                         WsEvent::Raw {
                             value,
                             generation,
@@ -444,25 +450,9 @@ impl Supervisor {
                                 continue;
                             }
                             if terminal_enabled {
-                                if let Some(received_at_utc) = received_at_utc {
-                                    let _ = router_cmd_tx
-                                        .send(RouterCommand::GatewayFrame {
-                                            value,
-                                            generation,
-                                            received_at_utc,
-                                        })
-                                        .await;
-                                } else {
-                                    warn!("gateway_v1 original WS receipt missing");
-                                    health
-                                        .write()
-                                        .gateway_v1
-                                        .as_mut()
-                                        .unwrap()
-                                        .publication_failed = true;
-                                }
                                 continue;
                             }
+                            let _ = received_at_utc;
                             match raw_tx.try_send(value) {
                                 Ok(()) => {
                                     let mut guard = health.write();
@@ -483,9 +473,15 @@ impl Supervisor {
                         } => {
                             if matches!(conn, ConnEvent::Reconnecting) {
                                 current_generation = generation;
-                                bars_acked = false;
                             } else if generation != current_generation {
                                 continue;
+                            }
+                            if terminal_enabled && !matches!(conn, ConnEvent::Connected) {
+                                let _ = router_cmd_tx
+                                    .send(RouterCommand::V1(
+                                        crate::gateway_v1::MdEvent::Disconnected { generation },
+                                    ))
+                                    .await;
                             }
                             let mut guard = health.write();
                             match conn {
@@ -574,7 +570,7 @@ impl Supervisor {
                                 continue;
                             }
                             match subscription_type.as_str() {
-                                "bars" => bars_acked = true,
+                                "bars" => {}
                                 "positions" => positions_manager.mark_synced(),
                                 "orders" => orders_manager.mark_synced(),
                                 "stop_orders" => stop_orders_manager.mark_synced(),
@@ -613,25 +609,6 @@ impl Supervisor {
                             let symbol = symbol.unwrap_or_else(|| "<unknown>".to_string());
                             bar_quality_stats.write().record_ignored(&symbol, reason);
                         }
-                    }
-                    if terminal_enabled && current_generation > 0 {
-                        let clock = crate::terminal_bar::Clock {
-                            utc: Utc::now().timestamp(),
-                            monotonic_ms: clock_epoch.elapsed().as_millis() as u64,
-                        };
-                        let feed = {
-                            let health = health.read();
-                            crate::terminal_bar::FeedEvidence {
-                                generation: current_generation,
-                                connected: health.ws_connected,
-                                subscribed: bars_acked,
-                                gap_resolved: *phase_tx.borrow() == GatewayPhase::LiveReady,
-                                last_rx_utc: health.ws_last_rx_ts,
-                            }
-                        };
-                        let _ = router_cmd_tx
-                            .send(RouterCommand::GatewayFeed { feed, clock })
-                            .await;
                     }
                 }
             }
@@ -1246,6 +1223,28 @@ impl Supervisor {
                 guard.scheduler_state =
                     market_state_for_silence_gate(cfg.trading_periods.as_ref(), now);
                 check_terminal_deadline(cfg.terminal_bar.as_ref(), &mut guard, now);
+            }
+
+            if let (Some(publication), Some(policy)) = (&confirmed_publication, &cfg.terminal_bar) {
+                let now = Utc::now().timestamp();
+                let day = crate::gateway_v1::local_date(now)?;
+                publication.select_day(day)?;
+                if day >= policy.first_live_session {
+                    for calendar in policy.symbols.values() {
+                        if let Some(label) = calendar.terminal_label(day)
+                            && let Err(error) = publication
+                                .observe_deadline(
+                                    label,
+                                    label + 600 + policy.max_lateness_seconds,
+                                    now,
+                                )
+                                .await
+                        {
+                            publication.fail("terminal_outcome_persistence_failed");
+                            warn!(%error,"V1 terminal outcome persistence failure");
+                        }
+                    }
+                }
             }
 
             let phase = *phase_tx.borrow();

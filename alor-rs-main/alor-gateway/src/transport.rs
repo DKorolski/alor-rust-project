@@ -80,6 +80,27 @@ pub struct StreamNames {
 
 #[async_trait]
 pub trait EventSink: Send + Sync {
+    fn gateway_v1_identity(&self) -> Option<String> {
+        None
+    }
+    async fn gateway_v1_audit_rows(&self) -> Result<usize> {
+        anyhow::bail!("sink does not support V1 audit integrity")
+    }
+    async fn terminal_outcomes(&self) -> Result<Vec<crate::gateway_v1::outcome::Outcome>> {
+        anyhow::bail!("sink does not support V1 terminal outcomes")
+    }
+    async fn record_terminal_outcome(
+        &self,
+        _outcome: crate::gateway_v1::outcome::Outcome,
+    ) -> Result<()> {
+        anyhow::bail!("sink does not support V1 terminal outcomes")
+    }
+    async fn read_confirmed_bar(
+        &self,
+        _label: i64,
+    ) -> Result<Option<(BarEvent, serde_json::Value)>> {
+        anyhow::bail!("sink does not support V1 canonical readback")
+    }
     async fn audit_bar_observation(
         &self,
         _bar: BarEvent,

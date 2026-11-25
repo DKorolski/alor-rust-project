@@ -25,6 +25,32 @@ struct CandidateSink {
 
 #[async_trait::async_trait]
 impl alor_gateway::transport::EventSink for CandidateSink {
+    async fn gateway_v1_audit_rows(&self) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+    fn gateway_v1_identity(&self) -> Option<String> {
+        Some("gateway_v1.owned_full".into())
+    }
+    async fn terminal_outcomes(
+        &self,
+    ) -> anyhow::Result<Vec<alor_gateway::gateway_v1::outcome::Outcome>> {
+        Ok(Vec::new())
+    }
+    async fn record_terminal_outcome(
+        &self,
+        _fact: alor_gateway::gateway_v1::outcome::Outcome,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn read_confirmed_bar(&self, label: i64) -> anyhow::Result<Option<(BarEvent, Value)>> {
+        Ok(self
+            .accepted
+            .lock()
+            .iter()
+            .find(|bar| bar.close_time_utc == label)
+            .cloned()
+            .map(|bar| (bar, serde_json::json!({}))))
+    }
     async fn confirmed_bar_head(&self) -> anyhow::Result<Option<BarEvent>> {
         Ok(None)
     }
@@ -95,6 +121,10 @@ async fn gateway_v1_full_transport_without_strategy_does_not_mutate_existing_acc
         let report=NamedTempFile::new().unwrap();let dump=NamedTempFile::new().unwrap();
         let mut cfg=test_config(ws_server.ws_url(),cws.ws_url(),report.path().to_string_lossy().into(),dump.path().to_string_lossy().into());
         cfg.tf_sec=600;cfg.control_cws_mode=ControlCwsMode::ActionScoped;
+        cfg.from_ts=chrono::Utc::now().timestamp()/600*600-1800;
+        cfg.gateway_v1_coverage=Some(serde_json::from_value(serde_json::json!({
+            "weekday":[{"start":"00:00:00","end":"23:50:00"}],
+            "weekend":[{"start":"00:00:00","end":"19:00:00"}]})).unwrap());
         let day=(chrono::Utc::now()+chrono::Duration::hours(3)).date_naive();
         cfg.terminal_bar=Some(serde_json::from_value(serde_json::json!({"enabled":true,"first_live_session":day,
             "grace_seconds":10,"max_lateness_seconds":90,"max_heartbeat_age_seconds":45,"max_clock_step_seconds":5,
@@ -580,6 +610,7 @@ fn test_config(
 ) -> AlorGatewayConfig {
     AlorGatewayConfig {
         terminal_bar: None,
+        gateway_v1_coverage: None,
         portfolio: "TEST".to_string(),
         exchange: "MOEX".to_string(),
         instrument_group: "RFUD".to_string(),

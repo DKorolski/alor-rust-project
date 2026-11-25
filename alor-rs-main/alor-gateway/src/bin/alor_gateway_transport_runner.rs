@@ -34,6 +34,21 @@ async fn main() -> anyhow::Result<()> {
     cfg.data_report_path = data_report_path.clone();
     cfg.bar_dump_path = bar_dump_path.clone();
 
+    let writer_lock = if cfg
+        .terminal_bar
+        .as_ref()
+        .is_some_and(|policy| policy.enabled)
+    {
+        let path = arg_value(&args, "--gateway-v1-lock-file")
+            .or_else(|| env::var("GATEWAY_V1_LOCK_FILE").ok())
+            .ok_or_else(|| anyhow::anyhow!("V1 requires an explicit single-writer lock file"))?;
+        Some(alor_gateway::gateway_v1::writer_lock::WriterLock::acquire(
+            path,
+        )?)
+    } else {
+        None
+    };
+
     let transport = build_transport_config(&args, &cfg);
 
     let supervisor = Supervisor::new(cfg.clone());
@@ -78,6 +93,16 @@ async fn main() -> anyhow::Result<()> {
         event_sink.qualify_gateway_v1_canary().await?;
         event_sink
             .pin_gateway_v1_policy(cfg.terminal_bar.as_ref().unwrap(), &artifact_sha256()?)
+            .await?;
+        event_sink
+            .pin_gateway_v1_coverage(
+                cfg.gateway_v1_coverage
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("V1 explicit coverage policy required"))?,
+            )
+            .await?;
+        event_sink
+            .pin_gateway_v1_writer_lock(writer_lock.as_ref().unwrap().path())
             .await?;
     }
     let command_source = RedisCommandSource::new(transport.clone())?;

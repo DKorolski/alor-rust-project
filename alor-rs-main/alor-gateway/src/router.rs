@@ -14,6 +14,7 @@ pub struct Router;
 
 #[derive(Debug)]
 pub enum RouterCommand {
+    V1(crate::gateway_v1::MdEvent),
     GatewayFeed {
         feed: crate::terminal_bar::FeedEvidence,
         clock: crate::terminal_bar::Clock,
@@ -457,7 +458,7 @@ fn parse_trade(value: &Value) -> Option<TradeEvent> {
     })
 }
 
-fn to_i64(value: &Value) -> Option<i64> {
+pub(crate) fn to_i64(value: &Value) -> Option<i64> {
     if let Some(v) = value.as_i64() {
         return Some(v);
     }

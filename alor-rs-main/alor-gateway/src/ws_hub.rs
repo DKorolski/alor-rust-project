@@ -3,7 +3,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicI64, AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -26,6 +26,7 @@ use crate::ws_subscriptions::{
 
 #[derive(Debug)]
 pub enum WsEvent {
+    V1(Box<crate::gateway_v1::MdEvent>),
     Raw {
         value: Value,
         generation: u64,
@@ -96,6 +97,8 @@ struct Subscription {
 struct SubscriptionManager {
     desired_subscriptions: HashMap<String, Subscription>,
     active_subscriptions: HashMap<String, Subscription>,
+    v1: Option<crate::gateway_v1::producer::Producer>,
+    v1_history_origin: Option<DataOrigin>,
 }
 
 impl SubscriptionManager {
@@ -184,6 +187,12 @@ enum ConnectionExit {
     RemoteEof,
 }
 
+struct ConnectionContext {
+    generation: u64,
+    scope: SubscriptionScope,
+    clock_origin: Instant,
+}
+
 impl ConnectionExit {
     fn reconnects(self, scope: SubscriptionScope) -> bool {
         scope != SubscriptionScope::Trading && matches!(self, Self::RemoteClose | Self::RemoteEof)
@@ -227,6 +236,7 @@ impl WsHub {
         let backfill_plan_task = backfill_plan.clone();
 
         let generation = Arc::new(AtomicU64::new(0));
+        let clock_origin = Instant::now();
         tokio::spawn(async move {
             let mut attempt: u64 = 0;
             let mut backoff = Duration::from_millis(cfg.backoff_initial_ms);
@@ -250,8 +260,11 @@ impl WsHub {
                     &event_tx,
                     &mut cmd_rx,
                     backfill_plan_task.clone(),
-                    current_generation,
-                    scope,
+                    ConnectionContext {
+                        generation: current_generation,
+                        scope,
+                        clock_origin,
+                    },
                 )
                 .await
                 {
@@ -348,15 +361,25 @@ async fn connect_and_run(
     event_tx: &mpsc::Sender<WsEvent>,
     cmd_rx: &mut mpsc::Receiver<HubCommand>,
     backfill_plan: Arc<RwLock<BackfillPlan>>,
-    generation: u64,
-    scope: SubscriptionScope,
+    context: ConnectionContext,
 ) -> anyhow::Result<ConnectionExit> {
+    let ConnectionContext {
+        generation,
+        scope,
+        clock_origin,
+    } = context;
     let token = token_provider
         .access_token_with_context("ws_hub_connect")
         .await?;
     let (ws_stream, _) = tokio_tungstenite::connect_async(&cfg.ws_url).await?;
     let (mut ws_sink, mut ws_stream) = ws_stream.split();
     let mut subscription_manager = SubscriptionManager::default();
+    if scope == SubscriptionScope::TradingTerminalV1 {
+        subscription_manager.v1 = Some(crate::gateway_v1::producer::Producer::new(
+            generation,
+            clock_origin,
+        ));
+    }
     let last_ws_rx_ts = Arc::new(AtomicI64::new(Utc::now().timestamp()));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(cfg.ws_ping_interval_sec));
 
@@ -379,6 +402,7 @@ async fn connect_and_run(
             ResyncMode::Cold => DataOrigin::History,
         }
     };
+    subscription_manager.v1_history_origin = Some(history_origin);
     let plan = backfill_plan.read().clone();
     let bars_from_ts = plan.from_ts.unwrap_or(cfg.from_ts);
     let skip_history = plan.from_ts.is_none() && cfg.skip_history_bars;
@@ -418,6 +442,7 @@ async fn connect_and_run(
     )
     .await?;
 
+    let mut terminal_tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
@@ -438,6 +463,7 @@ async fn connect_and_run(
                                 ResyncMode::Cold => DataOrigin::History,
                             }
                         };
+                        subscription_manager.v1_history_origin = Some(history_origin);
                         let bars_from_ts = from_ts.unwrap_or(cfg.from_ts);
                         let skip_history = from_ts.is_none() && cfg.skip_history_bars;
                         let _ = event_tx
@@ -525,7 +551,7 @@ async fn connect_and_run(
                     Some(Ok(Message::Text(txt))) => {
                         let now = Utc::now().timestamp();
                         last_ws_rx_ts.store(now, Ordering::SeqCst);
-                        if scope != SubscriptionScope::MarketDataOnly {
+                        if scope == SubscriptionScope::Trading {
                             let _ = event_tx
                                 .send(WsEvent::WsRx { ts: now, generation })
                                 .await;
@@ -548,12 +574,8 @@ async fn connect_and_run(
                                         continue;
                                     }
                                 }
-                                if event_tx
-                                    .send(WsEvent::Raw { value: val, generation,
-                                        received_at_utc: Some(now) })
-                                    .await
-                                    .is_err()
-                                {
+                                if send_raw_event(&mut subscription_manager,event_tx,val,
+                                    &bars_guid_map,generation,now).await.is_err() {
                                     return Ok(ConnectionExit::EventConsumerDropped);
                                 }
                             }
@@ -592,8 +614,40 @@ async fn connect_and_run(
                     None => return Ok(ConnectionExit::RemoteEof),
                 }
             }
+            _ = terminal_tick.tick(), if scope == SubscriptionScope::TradingTerminalV1 => {
+                if let Some(producer) = &subscription_manager.v1 {
+                    // The same task parsed and sent every earlier received frame.
+                    // No supervisor queue-emptiness guess or second timer publisher.
+                    let fence = producer.fence(last_ws_rx_ts.load(Ordering::SeqCst))?;
+                    event_tx.send(WsEvent::V1(Box::new(fence))).await
+                        .map_err(|_|anyhow::anyhow!("V1 fence consumer stopped"))?;
+                }
+            }
         }
     }
+}
+
+async fn send_raw_event(
+    manager: &mut SubscriptionManager,
+    tx: &mpsc::Sender<WsEvent>,
+    value: Value,
+    bars_guids: &HashMap<String, String>,
+    generation: u64,
+    received: i64,
+) -> anyhow::Result<()> {
+    let event = if let Some(producer) = &mut manager.v1 {
+        let is_bar = guid_of(&value).is_some_and(|guid| bars_guids.contains_key(&guid));
+        WsEvent::V1(Box::new(producer.frame(value, is_bar, received)?))
+    } else {
+        WsEvent::Raw {
+            value,
+            generation,
+            received_at_utc: Some(received),
+        }
+    };
+    tx.send(event)
+        .await
+        .map_err(|_| anyhow::anyhow!("WS raw consumer stopped"))
 }
 
 async fn best_effort_unsubscribe_all(
@@ -652,6 +706,20 @@ async fn subscribe_all(
         let mut attempt = 0;
         loop {
             let (guid, msg) = build_bars_subscribe(cfg, symbol, token, bars_from_ts, skip_history);
+            if let Some(producer) = &mut subscription_manager.v1 {
+                let started = producer.begin(
+                    guid.clone(),
+                    symbol.clone(),
+                    bars_from_ts,
+                    subscription_manager
+                        .v1_history_origin
+                        .unwrap_or(DataOrigin::History),
+                );
+                event_tx
+                    .send(WsEvent::V1(Box::new(started)))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("V1 subscribe consumer stopped"))?;
+            }
             bars_guid_map.insert(guid.clone(), symbol.clone());
             subscription_manager.add_subscription(Subscription {
                 guid: guid.clone(),
@@ -932,6 +1000,15 @@ async fn send_and_ack(
     }
     if let Some(subscription) = subscription_manager.activate_subscription(guid) {
         let subscription_type = subscription.subscription_type.clone();
+        if subscription_type == "bars"
+            && let Some(producer) = &mut subscription_manager.v1
+        {
+            let ack = producer.ack(guid)?;
+            event_tx
+                .send(WsEvent::V1(Box::new(ack)))
+                .await
+                .map_err(|_| anyhow::anyhow!("V1 ACK consumer stopped"))?;
+        }
         log_event(GatewayEvent::Subscribed {
             symbol: subscription.symbol,
             subscription_type: subscription_type.clone(),
@@ -966,18 +1043,28 @@ async fn read_until_guid(
     timeout_dur: Duration,
     event_tx: &mpsc::Sender<WsEvent>,
     bars_guid_map: &HashMap<String, String>,
-    subscription_manager: &SubscriptionManager,
+    subscription_manager: &mut SubscriptionManager,
     last_ws_rx_ts: &Arc<AtomicI64>,
     generation: u64,
     scope: SubscriptionScope,
 ) -> anyhow::Result<Value> {
-    let fut = async move {
-        while let Some(msg) = stream.next().await {
+    let fut = async {
+        let mut terminal_tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            let msg = tokio::select! {
+                msg=stream.next()=>match msg {Some(msg)=>msg,None=>break},
+                _=terminal_tick.tick(), if subscription_manager.v1.as_ref().is_some_and(|p|p.is_acked()) => {
+                    let fence=subscription_manager.v1.as_ref().unwrap().fence(last_ws_rx_ts.load(Ordering::SeqCst))?;
+                    event_tx.send(WsEvent::V1(Box::new(fence))).await
+                        .map_err(|_|anyhow::anyhow!("V1 ACK-wait fence consumer stopped"))?;
+                    continue;
+                }
+            };
             let msg = msg?;
             if let Message::Text(txt) = msg {
                 let now = Utc::now().timestamp();
                 last_ws_rx_ts.store(now, Ordering::SeqCst);
-                if scope != SubscriptionScope::MarketDataOnly {
+                if scope == SubscriptionScope::Trading {
                     let _ = event_tx
                         .send(WsEvent::WsRx {
                             ts: now,
@@ -997,13 +1084,15 @@ async fn read_until_guid(
                                 && val.get("httpCode").is_none()
                                 && val.get("data").is_some()
                             {
-                                let _ = event_tx
-                                    .send(WsEvent::Raw {
-                                        value: attach_symbol(val, bars_guid_map),
-                                        generation,
-                                        received_at_utc: Some(now),
-                                    })
-                                    .await;
+                                send_raw_event(
+                                    subscription_manager,
+                                    event_tx,
+                                    attach_symbol(val, bars_guid_map),
+                                    bars_guid_map,
+                                    generation,
+                                    now,
+                                )
+                                .await?;
                                 continue;
                             }
                             return Ok(val);
@@ -1027,13 +1116,15 @@ async fn read_until_guid(
                                 continue;
                             }
                         }
-                        let _ = event_tx
-                            .send(WsEvent::Raw {
-                                value: val,
-                                generation,
-                                received_at_utc: Some(now),
-                            })
-                            .await;
+                        send_raw_event(
+                            subscription_manager,
+                            event_tx,
+                            val,
+                            bars_guid_map,
+                            generation,
+                            now,
+                        )
+                        .await?;
                     }
                     Err(_) => {
                         let _ = event_tx

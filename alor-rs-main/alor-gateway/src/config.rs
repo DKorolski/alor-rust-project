@@ -36,6 +36,7 @@ impl ControlCwsMode {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AlorGatewayConfig {
     pub terminal_bar: Option<crate::terminal_bar::TerminalPolicy>,
+    pub gateway_v1_coverage: Option<crate::gateway_v1::CoveragePolicy>,
     pub portfolio: String,
     pub exchange: String,
     pub instrument_group: String,
@@ -135,6 +136,7 @@ impl AlorGatewayConfig {
 
         Ok(Self {
             terminal_bar: None,
+            gateway_v1_coverage: None,
             portfolio: get_required("ALOR_PORTFOLIO")?,
             exchange: env::var("ALOR_EXCHANGE").unwrap_or_else(|_| "MOEX".to_string()),
             instrument_group: env::var("ALOR_INSTRUMENT_GROUP")
@@ -273,6 +275,7 @@ impl AlorGatewayConfig {
 
         let config = Self {
             terminal_bar: None,
+            gateway_v1_coverage: None,
             portfolio: get_required_with_source("ALOR_PORTFOLIO", &mut sources)?,
             exchange: env_with_source("ALOR_EXCHANGE", "MOEX", &mut sources),
             instrument_group: env_with_source("ALOR_INSTRUMENT_GROUP", "RFUD", &mut sources),
@@ -547,6 +550,7 @@ impl AlorGatewayConfig {
 
         Ok(Self {
             terminal_bar: file_cfg.terminal_bar.clone(),
+            gateway_v1_coverage: file_cfg.gateway_v1_coverage.clone(),
             portfolio: file_cfg
                 .portfolio
                 .ok_or(ConfigError::MissingField("portfolio"))?,
@@ -770,6 +774,7 @@ impl AlorGatewayConfig {
 
         let config = Self {
             terminal_bar: file_cfg.terminal_bar.clone(),
+            gateway_v1_coverage: file_cfg.gateway_v1_coverage.clone(),
             portfolio: file_cfg
                 .portfolio
                 .clone()
@@ -990,6 +995,7 @@ pub enum ConfigError {
 #[derive(Debug, Deserialize)]
 struct FileConfig {
     terminal_bar: Option<crate::terminal_bar::TerminalPolicy>,
+    gateway_v1_coverage: Option<crate::gateway_v1::CoveragePolicy>,
     general: Option<GeneralConfig>,
     portfolio: Option<String>,
     exchange: Option<String>,

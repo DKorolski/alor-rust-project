@@ -6,6 +6,11 @@ Base revision: `fda4c87c0fe6f2db719341a63d58e123396189b0`.
 Branch: `feat/gateway-v1-terminal-20261125`.
 The patch is isolated from unrelated OI and strategy-runtime work.
 
+R1 follow-up: this note records the R0 implementation/qualification, not the
+current repair's test counts or source-only canary approval. See the
+[R1 review response](gateway-v1-r1-review-response-2026-11-25.md) for coverage,
+producer fence, epoch and durable-outcome corrections and remaining target gates.
+
 ## Scope And Compatibility
 
 This is an opt-in change to the full `alor_gateway_transport_runner`, not a
@@ -120,6 +125,7 @@ arguments. The following shows namespace/retention wiring only:
 p=gateway_v1.usdrubf.cohort001
 ./alor_gateway_transport_runner \
   --config gateway-v1.usdrubf.reviewed.toml \
+  --gateway-v1-lock-file "/run/gateway-v1/$p.lock" \
   --transport-source "$p" \
   --consumer-group "$p.command_reader" \
   --consumer-name canary \

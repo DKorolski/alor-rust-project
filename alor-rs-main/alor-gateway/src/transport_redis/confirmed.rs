@@ -4,6 +4,8 @@ use serde_json::Value;
 use super::RedisEventSink;
 use crate::models::BarEvent;
 
+mod outcomes;
+
 // Explicit label IDs reconcile uncertain XADD results without a second append.
 // This is opt-in and only valid for a dedicated one-instrument candidate stream.
 const APPEND: &str = r#"
@@ -16,6 +18,85 @@ return ARGV[2]
 "#;
 
 impl RedisEventSink {
+    pub async fn pin_gateway_v1_writer_lock(&self, path: &std::path::Path) -> Result<()> {
+        ensure!(path.is_absolute(), "writer lock identity must be absolute");
+        let path = path.to_str().context("writer lock path must be UTF-8")?;
+        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let _: String = redis::Script::new(
+            r#"
+if redis.call('EXISTS',KEYS[1])==0 then return redis.error_reply('candidate not qualified') end
+local old=redis.call('GET',KEYS[2])
+if old and old~=ARGV[1] then return redis.error_reply('publisher writer lock identity changed') end
+if not old then redis.call('SET',KEYS[2],ARGV[1]) end
+return ARGV[1]
+"#,
+        )
+        .key(format!("{}.canary_identity", self.config.source))
+        .key(format!("{}.writer_lock_identity", self.config.source))
+        .arg(path)
+        .invoke_async(&mut conn)
+        .await?;
+        Ok(())
+    }
+    pub(crate) async fn check_candidate_audit(&self) -> Result<usize> {
+        use std::collections::BTreeSet;
+        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let rows: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+            .arg(format!("{}.audit", self.config.streams.bars))
+            .arg("-")
+            .arg("+")
+            .arg("COUNT")
+            .arg(2049)
+            .query_async(&mut conn)
+            .await?;
+        let hashes: BTreeSet<String> = redis::cmd("SMEMBERS")
+            .arg(format!("{}.audit_seen", self.config.streams.bars))
+            .query_async(&mut conn)
+            .await?;
+        ensure!(
+            rows.ids.len() <= 2048 && rows.ids.len() == hashes.len(),
+            "candidate audit/index integrity or budget"
+        );
+        let mut seen = BTreeSet::new();
+        for row in rows.ids {
+            ensure!(row.map.len() == 1, "audit entry fields");
+            let raw: String = row.get("payload").context("audit payload missing")?;
+            let value: Value = serde_json::from_str(&raw)?;
+            let original: Option<BarEvent> = serde_json::from_value(value["original"].clone())?;
+            let observed: BarEvent = serde_json::from_value(value["observed"].clone())?;
+            let quote = |b: &BarEvent| {
+                serde_json::json!([b.symbol, b.close_time_utc, b.o, b.h, b.l, b.c, b.v])
+            };
+            let identity = serde_json::json!({"original":original.as_ref().map(quote),"observed":quote(&observed)});
+            let hash = crate::gateway_v1::digest(&identity)?;
+            ensure!(
+                value["version"] == "gateway_v1_audit"
+                    && value["canonical_rewritten"] == false
+                    && value["identity_sha256"] == hash
+                    && hashes.contains(&hash)
+                    && seen.insert(hash),
+                "candidate audit fact integrity"
+            );
+        }
+        Ok(seen.len())
+    }
+    pub async fn pin_gateway_v1_coverage(
+        &self,
+        policy: &crate::gateway_v1::CoveragePolicy,
+    ) -> Result<()> {
+        policy.validate()?;
+        let identity = serde_json::to_string(policy)?;
+        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let _:String=redis::Script::new(r#"
+if redis.call('EXISTS',KEYS[1])==0 then return redis.error_reply('candidate not qualified') end
+local old=redis.call('GET',KEYS[2])
+if old and old~=ARGV[1] then return redis.error_reply('coverage policy changed; new cohort required') end
+if not old then redis.call('SET',KEYS[2],ARGV[1]) end
+return ARGV[1]
+"#).key(format!("{}.canary_identity",self.config.source))
+            .key(format!("{}.coverage_identity",self.config.source)).arg(identity).invoke_async(&mut conn).await?;
+        Ok(())
+    }
     pub async fn pin_gateway_v1_policy(
         &self,
         policy: &crate::terminal_bar::TerminalPolicy,
@@ -95,6 +176,9 @@ local a = redis.call('TYPE', KEYS[1]).ok
 local b = redis.call('TYPE', KEYS[2]).ok
 if a ~= 'none' and a ~= 'stream' then return redis.error_reply('invalid audit stream') end
 if b ~= 'none' and b ~= 'set' then return redis.error_reply('invalid audit index') end
+if redis.call('XLEN', KEYS[1]) ~= redis.call('SCARD', KEYS[2]) then
+    return redis.error_reply('candidate audit/index integrity mismatch')
+end
 if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then return 0 end
 if redis.call('SCARD', KEYS[2]) >= 2048 then return redis.error_reply('candidate audit maintenance required') end
 redis.call('XADD', KEYS[1], '*', 'payload', ARGV[2])
@@ -250,7 +334,7 @@ fn validate_canary_transport(config: &crate::transport::TransportConfig) -> Resu
     Ok(())
 }
 
-fn checked(value: &Value, publisher: &str) -> Result<BarEvent> {
+pub(super) fn checked(value: &Value, publisher: &str) -> Result<BarEvent> {
     ensure!(
         value["schema_version"] == 1
             && value["msg_type"] == "bar"

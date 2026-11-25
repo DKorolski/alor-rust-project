@@ -7,6 +7,14 @@ use alor_types::MarketState;
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct GatewayV1Health {
+    pub current_session_date: Option<chrono::NaiveDate>,
+    pub terminal_status: Option<crate::gateway_v1::outcome::Status>,
+    pub terminal_history:
+        std::collections::BTreeMap<chrono::NaiveDate, crate::gateway_v1::outcome::Summary>,
+    pub md_recovery_complete: bool,
+    pub recovery_range_truncated: bool,
+    pub missing_required_count: usize,
+    pub missing_required_sample: Vec<i64>,
     pub audit_rows_total: u64,
     pub last_confirmed_label: Option<i64>,
     pub last_terminal_label: Option<i64>,
@@ -15,6 +23,7 @@ pub struct GatewayV1Health {
     pub last_ordinary_delay_seconds: Option<i64>,
     pub last_terminal_error: Option<String>,
     pub publication_failed: bool,
+    pub last_publication_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

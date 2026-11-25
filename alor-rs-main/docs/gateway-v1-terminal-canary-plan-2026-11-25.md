@@ -6,6 +6,10 @@ Status: architecture agreed; local opt-in implementation candidate prepared in
 See the [implementation and remaining gates](gateway-v1-terminal-implementation-2026-11-25.md).
 `gateway_v1` is the candidate release name, not a production-ready image claim.
 
+R0 review held source-only startup. The [R1 response](gateway-v1-r1-review-response-2026-11-25.md)
+and [checklist](gateway-v1-r1-canary-checklist-2026-11-25.md) supersede any reading
+of local R0 tests as deployment permission. R1/native/target review remains separate.
+
 ## Decision
 
 Qualify the next gateway version alongside the unchanged production gateways.

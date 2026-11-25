@@ -1,0 +1,32 @@
+{
+  "manifest_version": "gateway_v1_r1_release_candidate_v1",
+  "status": "TEMPLATE_NOT_TARGET_QUALIFIED",
+  "r0_commit": "3cda579b42d01b138d52876cf22fc714c9a566af",
+  "r1_commit": null,
+  "rust_toolchain": "1.95.0",
+  "target": "x86_64-unknown-linux-gnu",
+  "binary_sha256": null,
+  "image_digest": null,
+  "reviewed_config_sha256": null,
+  "terminal_policy_sha256": null,
+  "coverage_policy_sha256": null,
+  "native_linux_qualification": "PENDING_ISOLATED_TARGET",
+  "target_acl_persistence_resource_preflight": "PENDING",
+  "real_eod_and_reconnect": "NOT_STARTED",
+  "single_writer": "REQUIRED_KERNEL_LOCK_AND_PINNED_PATH",
+  "broker_command_producers": "FORBIDDEN",
+  "embedded_strategy": false,
+  "strategy_runtime": false,
+  "fresh_dedicated_redis": true,
+  "command_history_and_pending": "MUST_BE_ZERO_BEFORE_START",
+  "budgets_seconds": {
+    "terminal_grace": 10,
+    "terminal_lateness": 90,
+    "heartbeat_age": 45,
+    "wall_monotonic_divergence": 5
+  },
+  "source_only_canary_approval": "NOT_GRANTED",
+  "worker_attachment": "SEPARATE_REVIEW",
+  "live_execution": "NOT_APPROVED",
+  "deployment_authorized": false
+}
