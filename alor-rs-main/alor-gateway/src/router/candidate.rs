@@ -113,15 +113,31 @@ impl State {
                 }) {
                     return Ok(());
                 }
-                self.current.clear();
-                self.closed.clear();
                 let head = self.publication.confirmed();
-                self.coverage
-                    .seen
-                    .retain(|label| head.is_some_and(|head| *label <= head));
+                let retained: Vec<_> = self
+                    .closed
+                    .keys()
+                    .copied()
+                    .chain(self.current.values().map(|b| b.bar.close_time_utc))
+                    .collect();
+                self.coverage.seen.retain(|label| {
+                    head.is_some_and(|head| *label <= head) || retained.contains(label)
+                });
                 self.coverage.start(subscription, head)?;
                 if let Some(head) = head {
                     self.coverage.seen.insert(head);
+                    if let Some(recovery) = self.publication.confirmed_recovery().await? {
+                        self.coverage.irreversible.extend(
+                            recovery
+                                .missing_labels
+                                .into_iter()
+                                .chain(recovery.irreversible_missing_labels)
+                                .filter(|label| *label < head),
+                        );
+                    }
+                    if let Some(first) = self.coverage.irreversible.first() {
+                        self.coverage.from = self.coverage.from.min(*first);
+                    }
                 }
                 self.update_feed(clock, clock.utc, clock.utc.div_euclid(600) * 600 - 600)?;
             }
@@ -144,8 +160,7 @@ impl State {
                 {
                     self.coverage.acked = false;
                     self.coverage.connected = false;
-                    self.current.clear();
-                    self.closed.clear();
+                    // Keep received observations; their original epoch cannot prove forward EOD.
                 }
             }
             MdEvent::Frame {
@@ -227,6 +242,8 @@ impl State {
             "coverage_policy_sha256":crate::gateway_v1::digest(&self.coverage_policy)?,
             "first_received_at_utc":buffer.first,"last_received_at_utc":buffer.last,
             "observation_cutoff_utc":clock.utc,"recovery":recovery,
+            "ordinary_gap_recovery_seconds":self.coverage_policy.ordinary_gap_recovery_seconds,
+            "collection_quality":if recovery.md_recovery_complete {"complete"} else {"diagnostic_gap"},
             "forward_terminal":terminal && forward,"terminal":terminal});
         if terminal {
             evidence["publication_deadline_utc"] =
@@ -365,16 +382,22 @@ impl State {
             let terminal = self.policy.symbols[&buffer.bar.symbol].terminal_label(day);
             let before_deadline =
                 terminal.is_some_and(|t| clock.utc <= t + 600 + self.policy.max_lateness_seconds);
-            let current_gap = recovery
+            let recovery_deadline = recovery
                 .missing_labels
                 .iter()
-                .chain(&recovery.irreversible_missing_labels)
+                .filter(|missing| **missing < label && local_date(**missing).ok() == Some(day))
+                .map(|missing| missing + 600 + self.coverage_policy.ordinary_gap_recovery_seconds)
+                .min();
+            let irreversible = recovery
+                .irreversible_missing_labels
+                .iter()
                 .any(|missing| local_date(*missing).ok() == Some(day));
             if day >= self.policy.first_live_session
-                && before_deadline
-                && (!self.coverage.acked
-                    || (!recovery.md_recovery_complete && current_gap)
-                    || (terminal == Some(label) && !recovery.publication_queue_drained))
+                && ((!irreversible
+                    && recovery_deadline.is_some_and(|deadline| clock.utc < deadline))
+                    || (before_deadline
+                        && terminal == Some(label)
+                        && !recovery.publication_queue_drained))
             {
                 break;
             }

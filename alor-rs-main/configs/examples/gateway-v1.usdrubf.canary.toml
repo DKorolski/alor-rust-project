@@ -66,5 +66,7 @@ weekday_end = "23:50:00"
 # Required-slot contract for source qualification, not a model/session retune.
 # Target review must account for real breaks and any legitimately omitted slots.
 [gateway_v1_coverage]
+# Source collection budget from the missing interval's end, not model admission.
+ordinary_gap_recovery_seconds = 300
 weekday = [{ start = "07:00:00", end = "23:50:00" }]
 weekend = []

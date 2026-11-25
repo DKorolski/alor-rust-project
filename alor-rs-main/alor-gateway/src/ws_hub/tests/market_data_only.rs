@@ -1,4 +1,5 @@
 //! Owned in-memory WS transport. No Redis, real socket, broker or OAuth request.
+mod r1a;
 use super::*;
 use std::{
     pin::Pin,

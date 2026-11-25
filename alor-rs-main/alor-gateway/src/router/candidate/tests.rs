@@ -1,4 +1,5 @@
 //! R1 regressions exercise the actual epoch/receipt/fence protocol.
+mod r1a;
 use super::*;
 use crate::{
     gateway_v1::{
@@ -143,6 +144,7 @@ fn policy() -> TerminalPolicy {
 }
 fn coverage(start: &str) -> CoveragePolicy {
     CoveragePolicy {
+        ordinary_gap_recovery_seconds: 300,
         weekday: vec![RequiredWindow {
             start: start.parse().unwrap(),
             end: "23:50:00".parse().unwrap(),

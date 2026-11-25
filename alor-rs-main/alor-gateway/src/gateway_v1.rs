@@ -40,6 +40,8 @@ pub struct RequiredWindow {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoveragePolicy {
+    #[serde(default = "ordinary_gap_recovery_seconds")]
+    pub ordinary_gap_recovery_seconds: i64,
     pub weekday: Vec<RequiredWindow>,
     #[serde(default)]
     pub weekend: Vec<RequiredWindow>,
@@ -47,8 +49,16 @@ pub struct CoveragePolicy {
     pub overrides: BTreeMap<NaiveDate, Vec<RequiredWindow>>,
 }
 
+fn ordinary_gap_recovery_seconds() -> i64 {
+    300
+}
+
 impl CoveragePolicy {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=300).contains(&self.ordinary_gap_recovery_seconds),
+            "V1 ordinary gap recovery must be 1..300 seconds"
+        );
         ensure!(self.overrides.len() <= 64, "V1 coverage override budget");
         for windows in std::iter::once(&self.weekday)
             .chain(std::iter::once(&self.weekend))

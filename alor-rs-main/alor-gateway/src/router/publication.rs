@@ -110,6 +110,20 @@ impl Publication {
         )
     }
 
+    pub async fn confirmed_recovery(&self) -> Result<Option<RecoveryEvidence>> {
+        let Some(label) = self.confirmed() else {
+            return Ok(None);
+        };
+        let (_, proof) =
+            tokio::time::timeout(Duration::from_secs(3), self.sink.read_confirmed_bar(label))
+                .await??
+                .context("V1 confirmed head missing during gap recovery")?;
+        let recovery = proof
+            .get("recovery")
+            .context("V1 confirmed head recovery evidence missing")?;
+        Ok(Some(serde_json::from_value(recovery.clone())?))
+    }
+
     pub fn select_day(&self, day: chrono::NaiveDate) -> Result<()> {
         let facts = self.facts.lock();
         let mut health = self.health.write();

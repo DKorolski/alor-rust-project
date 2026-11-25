@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn ordinary_gap_budget_is_explicit_bounded_and_independent_of_terminal_budget() {
+    let value = serde_json::json!({"weekday":[{"start":"07:00:00","end":"23:50:00"}]});
+    let policy: CoveragePolicy = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(policy.ordinary_gap_recovery_seconds, 300);
+    policy.validate().unwrap();
+    for budget in [0, -1, 301] {
+        let mut invalid = value.clone();
+        invalid["ordinary_gap_recovery_seconds"] = serde_json::json!(budget);
+        assert!(
+            serde_json::from_value::<CoveragePolicy>(invalid)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+    let mut shorter = value;
+    shorter["ordinary_gap_recovery_seconds"] = serde_json::json!(45);
+    serde_json::from_value::<CoveragePolicy>(shorter)
+        .unwrap()
+        .validate()
+        .unwrap();
+}
+
+#[test]
 fn required_windows_exclude_breaks_weekends_and_overrides() {
     let coverage: CoveragePolicy = serde_json::from_value(serde_json::json!({"weekday":[
         {"start":"23:10:00","end":"23:20:00"},{"start":"23:30:00","end":"23:50:00"}]}))

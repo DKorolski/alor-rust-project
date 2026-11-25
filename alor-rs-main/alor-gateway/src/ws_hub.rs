@@ -1048,15 +1048,44 @@ async fn read_until_guid(
     generation: u64,
     scope: SubscriptionScope,
 ) -> anyhow::Result<Value> {
+    let deadline = tokio::time::Instant::now() + timeout_dur;
     let fut = async {
         let mut terminal_tick = tokio::time::interval(Duration::from_secs(1));
         loop {
-            let msg = tokio::select! {
-                msg=stream.next()=>match msg {Some(msg)=>msg,None=>break},
-                _=terminal_tick.tick(), if subscription_manager.v1.as_ref().is_some_and(|p|p.is_acked()) => {
-                    let fence=subscription_manager.v1.as_ref().unwrap().fence(last_ws_rx_ts.load(Ordering::SeqCst))?;
-                    event_tx.send(WsEvent::V1(Box::new(fence))).await
-                        .map_err(|_|anyhow::anyhow!("V1 ACK-wait fence consumer stopped"))?;
+            let fence_enabled = subscription_manager
+                .v1
+                .as_ref()
+                .is_some_and(|p| p.is_acked());
+            let wait = async {
+                tokio::select! {
+                    msg = stream.next() => Some(msg),
+                    _ = terminal_tick.tick(), if fence_enabled => None,
+                }
+            };
+            // V1's ACK budget bounds waiting, not delivery of a frame already received.
+            let next = if scope == SubscriptionScope::TradingTerminalV1 {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(subscription_ack_timeout(subscription_manager, guid));
+                }
+                tokio::time::timeout_at(deadline, wait)
+                    .await
+                    .map_err(|_| subscription_ack_timeout(subscription_manager, guid))?
+            } else {
+                wait.await
+            };
+            let msg = match next {
+                Some(Some(msg)) => msg,
+                Some(None) => break,
+                None => {
+                    let fence = subscription_manager
+                        .v1
+                        .as_ref()
+                        .unwrap()
+                        .fence(last_ws_rx_ts.load(Ordering::SeqCst))?;
+                    event_tx
+                        .send(WsEvent::V1(Box::new(fence)))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("V1 ACK-wait fence consumer stopped"))?;
                     continue;
                 }
             };
@@ -1141,23 +1170,26 @@ async fn read_until_guid(
         Err(anyhow::anyhow!("ws stream ended before response"))
     };
 
+    if scope == SubscriptionScope::TradingTerminalV1 {
+        return fut.await;
+    }
     match tokio::time::timeout(timeout_dur, fut).await {
         Ok(inner) => inner,
-        Err(_) => {
-            if let Some(subscription) = subscription_manager.desired_subscriptions.get(guid) {
-                log_event(GatewayEvent::AckTimeout {
-                    symbol: subscription.symbol.clone(),
-                    subscription_type: subscription.subscription_type.clone(),
-                });
-            } else {
-                log_event(GatewayEvent::AckTimeout {
-                    symbol: "<unknown>".to_string(),
-                    subscription_type: "<unknown>".to_string(),
-                });
-            }
-            Err(anyhow::anyhow!("ws subscribe timeout"))
-        }
+        Err(_) => Err(subscription_ack_timeout(subscription_manager, guid)),
     }
+}
+
+fn subscription_ack_timeout(manager: &SubscriptionManager, guid: &str) -> anyhow::Error {
+    let subscription = manager.desired_subscriptions.get(guid);
+    log_event(GatewayEvent::AckTimeout {
+        symbol: subscription
+            .map_or("<unknown>", |s| s.symbol.as_str())
+            .to_string(),
+        subscription_type: subscription
+            .map_or("<unknown>", |s| s.subscription_type.as_str())
+            .to_string(),
+    });
+    anyhow::anyhow!("ws subscribe timeout")
 }
 
 fn guid_of(value: &Value) -> Option<String> {
