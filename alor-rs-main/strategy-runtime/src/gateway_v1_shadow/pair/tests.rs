@@ -1,6 +1,7 @@
 use super::*;
 use crate::gateway_v1_shadow::{tests as f, RequiredWindow, Snapshot, StreamRow};
 
+mod finalization;
 mod long_generation;
 
 fn plan(symbol: &str) -> PairPlan {
@@ -416,12 +417,13 @@ fn model_admission_is_separate_and_never_order_capable() {
     let p = plan("USDRUBF");
     f::set_clock(f::ts("2026-11-26", "06:20:00"));
     let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-    for bad in ["missing", "orders", "plan", "legacy"] {
+    for bad in ["missing", "orders", "plan", "legacy", "legacy_r2"] {
         let mut a = admission(&p);
         match bad {
             "missing" => a.numerical_shadow_authorized = false,
             "orders" => a.order_emission_allowed = true,
             "legacy" => a.version = "gateway_v1_paired_numerical_admission_r1".into(),
+            "legacy_r2" => a.version = "gateway_v1_paired_numerical_admission_r2".into(),
             _ => a.plan_sha256 = "f".repeat(64),
         }
         assert!(

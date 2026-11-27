@@ -25,8 +25,8 @@ use crate::{
     shadow_session_context::{Barrier, Frozen, Identity, Policy, Receipt, Store},
 };
 
-const VERSION: &str = "gateway_v1_shadow_pair_r2";
-const ADMISSION_VERSION: &str = "gateway_v1_paired_numerical_admission_r2";
+const VERSION: &str = "gateway_v1_shadow_pair_r2a";
+const ADMISSION_VERSION: &str = "gateway_v1_paired_numerical_admission_r2a";
 const DAY_BARS: usize = 101;
 
 mod worker;
@@ -707,14 +707,25 @@ impl State {
                         || local(at)?.date() > d.date,
                     "V1 pair premature finalization"
                 );
-                let complete = d.quality == SessionQuality::Active
+                // Finalize can run after restart or while transport is paused,
+                // before the normal Ready-only loop checks newly durable audits.
+                let context_conflict = !adapter
+                    .revisions_at(&d.selected, view.source_transaction, plan.cutoff(d.date))?
+                    .is_empty();
+                let complete = !context_conflict
+                    && d.quality == SessionQuality::Active
                     && d.next_slot == DAY_BARS
                     && d.proof_known
                     && adapter.timely_terminal_at(d.date, view.source_transaction)
                     && d.sessions
                         .as_ref()
                         .is_some_and(|s| s.iter().all(|s| s.complete().is_ok()));
-                let quality = if complete {
+                let quality = if d.quality == SessionQuality::Active && context_conflict {
+                    SessionQuality::Incomplete {
+                        reason: "late_selected_context_revision".into(),
+                        label: None,
+                    }
+                } else if complete {
                     SessionQuality::Clean
                 } else if d.quality == SessionQuality::Active {
                     SessionQuality::Incomplete {

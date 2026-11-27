@@ -52,5 +52,5 @@
   "model_config_sha256": "REVIEW_REQUIRED_MODEL_CONFIG_FINGERPRINT",
   "first_session": "2026-11-30",
   "max_clean_sessions": 20,
-  "max_session_attempts": 60
+  "max_session_attempts": 25
 }
