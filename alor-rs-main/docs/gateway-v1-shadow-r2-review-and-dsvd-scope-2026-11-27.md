@@ -3,6 +3,11 @@
 Date: 2026-11-27. Desk review and local regressions only. No trading-code,
 gateway, source-policy, model/config, service, grant or deployment change.
 
+Follow-up: [R2a finalization hardening](gateway-v1-shadow-pair-r2a-finalization-2026-11-27.md)
+reproduces and fixes G2 locally after the reviewed `adbe005` baseline. Findings
+below describe that original R2 snapshot; they do not claim native R2a or target
+acceptance. G1/G3 and the independent IMOEXF component bridge remain pending.
+
 ## Review Disposition
 
 External review: `Gateway_V1_Shadow_Pair_R2_Review_b1603c0b2376_RU.md`.
