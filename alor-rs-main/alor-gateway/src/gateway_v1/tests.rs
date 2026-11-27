@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn recovery_scope_is_explicit_and_legacy_policy_bytes_do_not_change() {
+    let encoded = r#"{"ordinary_gap_recovery_seconds":300,"weekday":[{"start":"07:00:00","end":"23:50:00"}],"weekend":[],"overrides":{}}"#;
+    let legacy: CoveragePolicy = serde_json::from_str(encoded).unwrap();
+    assert_eq!(legacy.recovery_scope, RecoveryScope::RetainedPrefix);
+    assert_eq!(serde_json::to_string(&legacy).unwrap(), encoded);
+    let mut value: Value = serde_json::from_str(encoded).unwrap();
+    value["recovery_scope"] = serde_json::json!("current_session");
+    let scoped: CoveragePolicy = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(scoped.recovery_scope, RecoveryScope::CurrentSession);
+    assert_ne!(digest(&legacy).unwrap(), digest(&scoped).unwrap());
+    assert_eq!(serde_json::to_value(&scoped).unwrap(), value);
+    value["recovery_scope"] = serde_json::json!("ignore_gaps");
+    assert!(serde_json::from_value::<CoveragePolicy>(value).is_err());
+}
+
+#[test]
 fn ordinary_gap_budget_is_explicit_bounded_and_independent_of_terminal_budget() {
     let value = serde_json::json!({"weekday":[{"start":"07:00:00","end":"23:50:00"}]});
     let policy: CoveragePolicy = serde_json::from_value(value.clone()).unwrap();

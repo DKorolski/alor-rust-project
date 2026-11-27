@@ -68,6 +68,7 @@ pub(super) fn plan(symbol: &str) -> ReaderPlan {
                 }],
                 weekend: vec![],
                 overrides: BTreeMap::new(),
+                recovery_scope: RecoveryScope::RetainedPrefix,
             },
         },
         first_label_utc: ts("2026-11-26", "07:00:00"),
@@ -244,6 +245,38 @@ fn original_publication_and_real_durable_receipt_are_distinct() {
     assert_eq!(input.collector_durable_at_utc, clock());
     assert!(input.numerical_candidate(&p).is_some());
     assert!(!a.status().model_admitted && !a.status().order_emission_allowed);
+}
+
+#[test]
+fn recovery_scope_is_pinned_and_default_native_hashes_stay_compatible() {
+    let legacy = plan("USDRUBF");
+    set_clock(legacy.first_label_utc + 610);
+    let value = serde_json::to_value(&legacy.binding.coverage).unwrap();
+    assert!(value.get("recovery_scope").is_none());
+    let native: alor_gateway::gateway_v1::CoveragePolicy = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        hash(&legacy.binding.coverage).unwrap(),
+        alor_gateway::gateway_v1::digest(&native).unwrap()
+    );
+    let mut scoped = legacy.clone();
+    scoped.binding.coverage.recovery_scope = RecoveryScope::CurrentSession;
+    let native: alor_gateway::gateway_v1::CoveragePolicy =
+        serde_json::from_value(serde_json::to_value(&scoped.binding.coverage).unwrap()).unwrap();
+    assert_eq!(
+        hash(&scoped.binding.coverage).unwrap(),
+        alor_gateway::gateway_v1::digest(&native).unwrap()
+    );
+    assert_ne!(
+        hash(&legacy.binding.coverage).unwrap(),
+        hash(&scoped.binding.coverage).unwrap()
+    );
+    let (_root, mut reader) = create(&scoped);
+    let old = snapshot(&legacy, vec![row(&legacy, legacy.first_label_utc, "live")]);
+    assert!(
+        reader.accept(old).is_err(),
+        "new scope must never accept an old cohort's pins"
+    );
+    assert_eq!(reader.status().accepted_bars, 0);
 }
 #[test]
 fn old_forward_readback_never_becomes_timely_model_input() {

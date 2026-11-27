@@ -14,7 +14,8 @@ pub use adapter::{
     AcceptedInput, Adapter, DayQuality, ReaderPlan, ReaderStatus, Snapshot, SourceState,
 };
 pub use contract::{
-    Binding, CoveragePolicy, GatewayBar, RequiredWindow, SessionCalendar, TerminalPolicy,
+    Binding, CoveragePolicy, GatewayBar, RecoveryScope, RequiredWindow, SessionCalendar,
+    TerminalPolicy,
 };
 
 pub(crate) fn hash(value: &impl Serialize) -> Result<String> {

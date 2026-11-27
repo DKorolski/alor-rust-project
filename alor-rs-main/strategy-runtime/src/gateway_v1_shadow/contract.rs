@@ -55,6 +55,20 @@ pub struct CoveragePolicy {
     pub weekday: Vec<RequiredWindow>,
     pub weekend: Vec<RequiredWindow>,
     pub overrides: BTreeMap<NaiveDate, Vec<RequiredWindow>>,
+    #[serde(default, skip_serializing_if = "RecoveryScope::is_retained_prefix")]
+    pub recovery_scope: RecoveryScope,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryScope {
+    #[default]
+    RetainedPrefix,
+    CurrentSession,
+}
+impl RecoveryScope {
+    fn is_retained_prefix(&self) -> bool {
+        *self == Self::RetainedPrefix
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

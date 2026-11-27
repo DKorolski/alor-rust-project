@@ -1,4 +1,5 @@
 //! R1 regressions exercise the actual epoch/receipt/fence protocol.
+mod g1;
 mod r1a;
 use super::*;
 use crate::{
@@ -151,6 +152,7 @@ fn coverage(start: &str) -> CoveragePolicy {
         }],
         weekend: vec![],
         overrides: BTreeMap::new(),
+        recovery_scope: crate::gateway_v1::RecoveryScope::RetainedPrefix,
     }
 }
 fn identity(epoch: u64, start: &str, from: &str) -> SubscriptionIdentity {

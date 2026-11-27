@@ -36,6 +36,20 @@ pub struct RequiredWindow {
     pub end: NaiveTime,
 }
 
+/// Explicit readiness horizon; omitted legacy mode preserves native policy hashes.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryScope {
+    #[default]
+    RetainedPrefix,
+    CurrentSession,
+}
+impl RecoveryScope {
+    fn is_retained_prefix(&self) -> bool {
+        *self == Self::RetainedPrefix
+    }
+}
+
 /// Explicit required slots, not an inference that every market emits zero-volume bars.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +61,8 @@ pub struct CoveragePolicy {
     pub weekend: Vec<RequiredWindow>,
     #[serde(default)]
     pub overrides: BTreeMap<NaiveDate, Vec<RequiredWindow>>,
+    #[serde(default, skip_serializing_if = "RecoveryScope::is_retained_prefix")]
+    pub recovery_scope: RecoveryScope,
 }
 
 fn ordinary_gap_recovery_seconds() -> i64 {
@@ -286,8 +302,21 @@ impl Coverage {
             .subscription
             .as_ref()
             .context("V1 subscription not started")?;
-        let from = self.from.max(through.saturating_sub(32 * 86400));
-        let range_truncated = from > self.from;
+        let required_from = if policy.recovery_scope == RecoveryScope::CurrentSession {
+            let start = local_date(through)?
+                .and_hms_opt(0, 0, 0)
+                .context("V1 current-session date")?
+                .and_utc()
+                .timestamp()
+                - 10800;
+            self.from.max(start)
+        } else {
+            self.from
+        };
+        // Scope is an explicitly pinned policy, not a repair of the retained
+        // prefix. Old gap observations/outcomes stay immutable and auditable.
+        let from = required_from.max(through.saturating_sub(32 * 86400));
+        let range_truncated = from > required_from;
         let required = policy.labels(terminal, symbol, from, through)?;
         let missing: Vec<_> = required.difference(&self.seen).copied().collect();
         Ok(RecoveryEvidence {

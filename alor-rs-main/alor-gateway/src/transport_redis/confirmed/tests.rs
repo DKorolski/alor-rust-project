@@ -277,6 +277,14 @@ async fn owned_redis_coverage_policy_is_pinned_per_cohort() {
     let mut changed = coverage.clone();
     changed.weekday[0].start = "09:00:00".parse().unwrap();
     assert!(r.sink.pin_gateway_v1_coverage(&changed).await.is_err());
+    let mut scoped = coverage.clone();
+    scoped.recovery_scope = crate::gateway_v1::RecoveryScope::CurrentSession;
+    assert!(r.sink.pin_gateway_v1_coverage(&scoped).await.is_err());
+    let fresh = OwnedRedis::start().await;
+    fresh.sink.qualify_gateway_v1_canary().await.unwrap();
+    fresh.sink.pin_gateway_v1_coverage(&scoped).await.unwrap();
+    fresh.sink.pin_gateway_v1_coverage(&scoped).await.unwrap();
+    assert!(fresh.sink.pin_gateway_v1_coverage(&coverage).await.is_err());
 }
 
 fn config(url: String) -> TransportConfig {
