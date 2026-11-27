@@ -84,6 +84,14 @@ remain separate gates. Source startup/restart is still allowed 24/7.
   probe must set ALOR_TEST_REDIS_SERVER explicitly; the first invocation without
   it failed before any server was started and was rerun with the owned binary.
 
+The separate source prototype is local commit `e55dcdd`. Combined preparation
+commit `74e1e9c` includes deterministic G2/R2a commit `061893e`. Its repeated V1
+library subset passed 46 / 0 failed / 2 ignored (346.99 seconds), with the explicit
+read-only Unix-socket Redis probe separately passing 1 / 0 / 0. The focused
+subsets are not extra full-suite counts. Gateway/runtime all-target clippy and
+fmt/diff checks passed. This is still local verification, not a composed G1 or
+native Linux release claim; old R2 benchmark results do not qualify this code.
+
 ## Required Before Attachment
 
 1. Keep a scoped source freeze distinct from accepted gateway 8352caf and the
