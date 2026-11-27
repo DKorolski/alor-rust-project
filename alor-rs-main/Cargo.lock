@@ -1580,6 +1580,7 @@ dependencies = [
 name = "strategy-runtime"
 version = "0.1.0"
 dependencies = [
+ "alor-gateway",
  "alor-protocol",
  "alor-types",
  "anyhow",

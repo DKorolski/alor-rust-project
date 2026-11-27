@@ -1,7 +1,8 @@
 # Gateway V1 Read-Only Shadow Adapter Design
 
-Status: design only; not implemented or admitted by R1.
-This is a separate scoped work/review line from the gateway fixes.
+Status: R0 input reader implemented in a separate scoped work/review line;
+not deployed or model-admitted. R1 gateway acceptance does not admit the reader.
+See [implementation and remaining gates](gateway-v1-shadow-adapter-r0-2026-11-26.md).
 
 ## Topology
 

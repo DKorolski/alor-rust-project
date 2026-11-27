@@ -1,0 +1,8 @@
+{
+  "version": "gateway_v1_paired_numerical_admission_r2",
+  "plan_sha256": "REVIEW_REQUIRED_EXACT_PAIR_PLAN_FINGERPRINT",
+  "issued_at_utc": 0,
+  "authorized_by": "REVIEW_REQUIRED_OPERATOR_DECISION",
+  "numerical_shadow_authorized": false,
+  "order_emission_allowed": false
+}

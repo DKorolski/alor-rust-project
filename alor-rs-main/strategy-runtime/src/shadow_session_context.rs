@@ -443,7 +443,12 @@ impl Store {
 
     // Not a retrospective receipt override: this one-time context import is
     // admitted only before a future activation and retains the actual clocks.
-    fn bootstrap(&mut self, receipts: &[Receipt], day: NaiveDate, now: i64) -> Result<()> {
+    pub(crate) fn bootstrap(
+        &mut self,
+        receipts: &[Receipt],
+        day: NaiveDate,
+        now: i64,
+    ) -> Result<()> {
         self.bootstrap_inner(receipts, day, now, false)
     }
 
@@ -578,7 +583,7 @@ impl Store {
         let cutoff = self.identity.cutoff(day);
         self.collect_anchors(day, cutoff)
     }
-    fn freeze(&mut self, day: NaiveDate, now: i64, barrier: &Barrier) -> Result<Frozen> {
+    pub(crate) fn freeze(&mut self, day: NaiveDate, now: i64, barrier: &Barrier) -> Result<Frozen> {
         self.freeze_inner(day, now, barrier, None)
     }
 

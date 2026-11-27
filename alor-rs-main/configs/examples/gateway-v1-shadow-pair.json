@@ -1,0 +1,56 @@
+{
+  "reader": {
+    "generation": "REVIEW_REQUIRED_NEW_PAIR_GENERATION",
+    "binding": {
+      "publisher": "gateway_v1.review.usdrubf.weekend",
+      "symbol": "USDRUBF",
+      "command_consumer_group": "gateway_v1.review.usdrubf.weekend.consumer",
+      "binary_sha256": "REVIEW_REQUIRED_ACCEPTED_GATEWAY_BINARY_SHA256",
+      "target_manifest_sha256": "REVIEW_REQUIRED_TARGET_MANIFEST_SHA256",
+      "terminal": {
+        "enabled": true,
+        "first_live_session": "2026-11-30",
+        "grace_seconds": 10,
+        "max_lateness_seconds": 90,
+        "max_heartbeat_age_seconds": 45,
+        "max_clock_step_seconds": 5,
+        "symbols": {
+          "USDRUBF": {
+            "weekday_end": "23:50:00",
+            "weekend_end": "19:00:00",
+            "overrides": {}
+          }
+        }
+      },
+      "coverage": {
+        "ordinary_gap_recovery_seconds": 300,
+        "weekday": [{ "start": "07:00:00", "end": "23:50:00" }],
+        "weekend": [{ "start": "10:00:00", "end": "19:00:00" }],
+        "overrides": {}
+      }
+    },
+    "first_label_utc": 0,
+    "first_prospective_session": "2026-11-30",
+    "excluded_dates": ["2026-11-28", "2026-11-29"],
+    "max_health_age_seconds": 45,
+    "max_queue_age_seconds": 30,
+    "max_ordinary_model_lateness_seconds": 360,
+    "max_terminal_model_lateness_seconds": 120
+  },
+  "model": {
+    "engine": "usdrubf",
+    "settings": {
+      "model_id": "previous_day07_h4_w4",
+      "family": "previous_day",
+      "context_hour": 7,
+      "clock_hour": 7,
+      "mr_horizon": 4,
+      "bo_wait": 4,
+      "mr_start_delay": 0
+    }
+  },
+  "model_config_sha256": "REVIEW_REQUIRED_MODEL_CONFIG_FINGERPRINT",
+  "first_session": "2026-11-30",
+  "max_clean_sessions": 20,
+  "max_session_attempts": 60
+}

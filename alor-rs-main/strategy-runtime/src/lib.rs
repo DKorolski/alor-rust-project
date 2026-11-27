@@ -1,4 +1,5 @@
 pub mod config;
+pub mod gateway_v1_shadow;
 pub mod health_server;
 pub mod live_guard;
 mod paper_prices;

@@ -1,0 +1,25 @@
+{
+  "late_regular": {
+    "session": "2026-11-27",
+    "expected_regular": ["2026-11-26", "2026-11-25"],
+    "fallback_rejected": ["2026-11-25", "2026-11-24"],
+    "receipt_offsets_seconds": [-1, 0, 5]
+  },
+  "eligible_weekend": {
+    "session": "2026-12-07",
+    "weekday_only": ["2026-12-04", "2026-12-03"],
+    "weekend_context_no_trades": ["2026-12-06", "2026-12-05"],
+    "weekend_context_first_label_local": "09:50:00",
+    "weekend_context_bars": 55,
+    "weekend_context_high": 110.0,
+    "pre_session_events": 0,
+    "pre_session_trades": 0
+  },
+  "excluded_weekend": {
+    "session": "2026-11-30",
+    "raw_excluded_dates": ["2026-11-28", "2026-11-29"],
+    "both_arms": ["2026-11-27", "2026-11-26"],
+    "regular_context_high": 102.0,
+    "pre_session_events": 0
+  }
+}
