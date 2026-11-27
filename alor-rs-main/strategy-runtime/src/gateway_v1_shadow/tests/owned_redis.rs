@@ -7,7 +7,7 @@ use std::{
 
 use super::*;
 
-struct OwnedRedis {
+pub(crate) struct OwnedRedis {
     child: Child,
     _root: tempfile::TempDir,
     socket: PathBuf,
@@ -19,7 +19,7 @@ impl Drop for OwnedRedis {
     }
 }
 impl OwnedRedis {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let socket = root.path().join("redis.sock");
         let child = Command::new(
@@ -52,7 +52,10 @@ impl OwnedRedis {
             socket,
         }
     }
-    fn client(&self, reader: bool) -> redis::Client {
+    pub(crate) fn url(&self) -> String {
+        format!("unix://{}", self.socket.display())
+    }
+    pub(crate) fn client(&self, reader: bool) -> redis::Client {
         redis::Client::open(redis::ConnectionInfo {
             addr: redis::ConnectionAddr::Unix(self.socket.clone()),
             redis: redis::RedisConnectionInfo {

@@ -32,6 +32,6 @@ toml = "0.8.19"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [dev-dependencies]
-alor-gateway = { path = "../alor-gateway" }
+alor-gateway = { path = "../alor-gateway", features = ["gateway-v1-qualification"] }
 serde_json = { workspace = true }
 tempfile = "3"

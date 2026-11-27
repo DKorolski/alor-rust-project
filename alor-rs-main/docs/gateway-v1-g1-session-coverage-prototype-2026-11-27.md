@@ -4,6 +4,11 @@ Date: 2026-11-27. Separate source worktree. LOCAL PROTOTYPE, NOT ACCEPTED RELEAS
 No VPS change, deployment, source replacement or model attachment. Existing
 accepted Gateway V1/canary, live, old shadows and RI remain untouched.
 
+Follow-up implementation: [owned Redis composition](gateway-v1-g1-owned-composition-2026-11-27.md).
+The in-memory checks described below are the original source-level prototype;
+the follow-up records the separate native-publication/Redis/reader/pair gate and
+its limitations. Neither document grants native Linux or target admission.
+
 ## Reproduction
 
 The actual native candidate State / Publication protocol produced D1 with one
@@ -97,11 +102,14 @@ native Linux release claim; old R2 benchmark results do not qualify this code.
 1. Keep a scoped source freeze distinct from accepted gateway 8352caf and the
    reviewed R2 b160 snapshot. Include deterministic G2/R2a finalization before
    any combined worker qualification; do not deploy the older R2 model driver.
-2. Complete an owned real Redis composition with native publication/health,
+2. Repeat the locally passing owned real Redis composition on the exact native
+   Linux source/release, with native publication/health,
    reader WAL and pair: D1 irreversible gap, overnight resubscribe and restart,
    complete D2 with genuine source TIMELY, retained D1 evidence and mandatory-
    anchor HOLD, then model resumption on two fresh regular anchors. Do not set
-   Ready synthetically to pass this gate.
+   Ready synthetically to pass this gate. The separate local follow-up covers
+   both instruments, reconnect and component reconstruction, plus negative
+   controls; it does not qualify an OS restart, real WS night or target source.
 3. Fresh exact native Linux release, owned polling/load and end-to-end restore
    tests, dated calendar/capacity/ACL/UID/manifest preflight and explicit approval.
    Prepare separate DSVD-capable USD and IMO sources; do not mutate old sources.

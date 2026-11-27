@@ -8,6 +8,11 @@ reproduces and fixes G2 locally after the reviewed `adbe005` baseline. Findings
 below describe that original R2 snapshot; they do not claim native R2a or target
 acceptance. G1/G3 and the independent IMOEXF component bridge remain pending.
 
+Later local G1 composition work is tracked in
+[the owned Redis qualification note](gateway-v1-g1-owned-composition-2026-11-27.md).
+This original R2 disposition is retained as historical review context; new local
+evidence does not qualify the old R2 binary or authorize source installation.
+
 ## Review Disposition
 
 External review: `Gateway_V1_Shadow_Pair_R2_Review_b1603c0b2376_RU.md`.

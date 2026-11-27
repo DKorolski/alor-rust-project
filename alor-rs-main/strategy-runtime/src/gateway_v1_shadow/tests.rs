@@ -14,7 +14,7 @@ use crate::{
     DataOrigin,
 };
 
-mod owned_redis;
+pub(crate) mod owned_redis;
 
 thread_local! {static CLOCK:Cell<i64>=const {Cell::new(0)};}
 pub(super) fn clock() -> i64 {

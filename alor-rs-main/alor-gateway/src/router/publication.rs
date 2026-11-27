@@ -77,7 +77,7 @@ impl Publication {
         Ok(publication)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "gateway-v1-qualification"))]
     pub(crate) fn set_test_clock(owner: &mut Arc<Self>, clock: fn() -> i64) {
         Arc::get_mut(owner)
             .expect("set fixture clock before sharing")

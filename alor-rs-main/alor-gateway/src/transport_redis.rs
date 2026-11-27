@@ -20,12 +20,33 @@ mod confirmed;
 pub struct RedisEventSink {
     client: redis::Client,
     config: TransportConfig,
+    #[cfg(feature = "gateway-v1-qualification")]
+    qualification_clock: Option<fn() -> i64>,
 }
 
 impl RedisEventSink {
     pub fn new(config: TransportConfig) -> Result<Self> {
         let client = redis::Client::open(config.redis_url.clone())?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            #[cfg(feature = "gateway-v1-qualification")]
+            qualification_clock: None,
+        })
+    }
+
+    #[cfg(feature = "gateway-v1-qualification")]
+    pub(crate) fn with_qualification_clock(mut self, clock: fn() -> i64) -> Self {
+        self.qualification_clock = Some(clock);
+        self
+    }
+
+    fn timestamp(&self) -> i64 {
+        #[cfg(feature = "gateway-v1-qualification")]
+        if let Some(clock) = self.qualification_clock {
+            return clock();
+        }
+        Utc::now().timestamp()
     }
 
     async fn publish_event<T: serde::Serialize>(
@@ -36,12 +57,7 @@ impl RedisEventSink {
         maxlen: usize,
     ) -> Result<()> {
         let mut conn = self.client.get_multiplexed_async_connection().await?;
-        let envelope = Envelope::new(
-            Utc::now().timestamp(),
-            &self.config.source,
-            msg_type,
-            payload,
-        );
+        let envelope = Envelope::new(self.timestamp(), &self.config.source, msg_type, payload);
         let json = serde_json::to_string(&envelope)?;
         let _: redis::Value = redis::cmd("XADD")
             .arg(stream)

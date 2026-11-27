@@ -274,7 +274,7 @@ return ARGV[1]
         );
         let envelope = serde_json::json!({
             "schema_version":1,"msg_type":"bar","source":self.config.source,
-            "ts_utc":chrono::Utc::now().timestamp(),"payload":event,
+            "ts_utc":self.timestamp(),"payload":event,
             "gateway_evidence":{"version":"gateway_v1","observation":evidence}
         });
         let raw = serde_json::to_string(&envelope)?;

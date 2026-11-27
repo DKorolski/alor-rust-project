@@ -20,6 +20,9 @@ use crate::{
     terminal_bar::{Clock, FeedEvidence, TerminalFinalizer, TerminalPolicy},
 };
 
+#[cfg(feature = "gateway-v1-qualification")]
+pub(super) mod qualification;
+
 #[derive(Clone)]
 struct Buffered {
     bar: BarEvent,

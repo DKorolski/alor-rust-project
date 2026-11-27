@@ -3,6 +3,10 @@ name = "alor-gateway"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Test harness only; never enable in a deployable gateway artifact.
+gateway-v1-qualification = []
+
 [dependencies]
 async-trait = { workspace = true }
 anyhow = "1.0"

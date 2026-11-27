@@ -10,6 +10,9 @@ use crate::models::{BarEvent, DataOrigin, OrderEvent, PositionEvent, StopOrderEv
 mod candidate;
 pub(crate) mod publication;
 
+#[cfg(feature = "gateway-v1-qualification")]
+pub use candidate::qualification::GatewayV1Qualification;
+
 pub struct Router;
 
 #[derive(Debug)]
