@@ -4,6 +4,10 @@ Date: 2026-11-28. Local implementation milestone; NOT DEPLOYED / NOT ADMITTED.
 Gateway V1 operational source stays `35a40206`. The accepted pair, gateway,
 live runtimes, old shadow, RI and weekday-only canary are unchanged.
 
+The separate [campaign R1 wrapper](gateway-v1-imo-campaign-r1-2026-11-28.md)
+now supplies the multi-session admission/seal/publication layer described below.
+This page continues to describe the lower-level numerical core, not a grant.
+
 ## Scope
 
 `gateway_v1_shadow::components` is a one-session numerical bridge over the

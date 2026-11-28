@@ -15,12 +15,13 @@ WAL/output/checkpoint replay, immutable one-time OI capture, deadline-local
 incomplete days and Finalize-time consumed-field revision checks through PAUSE.
 Recovery bars may project to historical context, never to forward Live input.
 
-This is NOT yet a multi-day worker, CLI, installation or model admission.
-The remaining critical line is a dated campaign coordinator, separate admission
-contract, durable-time seals before any output/count publication,
-post-Finalize analytical flags, read-only executable/sandbox and native
-campaign-sized performance qualification for this new worker. The accepted R2a
-G3 results must not be relabelled as qualification of this different worker.
+The separate R1 campaign coordinator and CLI now implement dated multi-session
+state, exact-plan admission, payload durability seals, sealed output/counters,
+restart continuity and post-Finalize analytical flags. See the
+[campaign R1 contract](gateway-v1-imo-campaign-r1-2026-11-28.md).
+This is still NOT an installation or model admission. Native qualification
+evidence and capacity results accompany its scoped source commit separately;
+the accepted R2a G3 results must not be relabelled as qualification of this worker.
 AA/AB do not wait for OI qualification; missing/invalid OI only closes NEW BO in
 the OI arm. Gate validity and price-session quality are independent outputs.
 See [single-session core contract](gateway-v1-imo-component-core-2026-11-28.md).

@@ -22,6 +22,8 @@ use crate::{
 };
 
 const VERSION: &str = "gateway_v1_shadow_reader_r0";
+#[path = "component_inputs.rs"]
+pub(super) mod component_inputs;
 #[path = "pair_inputs.rs"]
 pub(super) mod pair_inputs;
 pub(crate) const MAX_BARS: usize = 4096;

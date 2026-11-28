@@ -29,6 +29,7 @@ const ARMS: [Arm; 3] = [Arm::ImoAa, Arm::ImoAb, Arm::ImoAbOi];
 
 mod oi;
 use oi::Decision as OiDecision;
+pub mod campaign;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,6 +144,10 @@ enum Operation {
     Finalize {
         view: LedgerView,
         read: Option<ReadWitness>,
+    },
+    /// Only the campaign may select this after a separately sealed timely proof.
+    FinalizeAfterSealedProof {
+        view: LedgerView,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -433,6 +438,24 @@ impl State {
                 if self.quality == Quality::Active
                     && self.next_slot == labels.len()
                     && read.is_some()
+                    && adapter.timely_terminal_at(plan.date, view.source_transaction)
+                    && self
+                        .engines
+                        .as_ref()
+                        .is_some_and(|e| e.iter().all(Engine::is_complete))
+                {
+                    self.quality = Quality::Clean;
+                } else {
+                    self.incomplete("eod_not_qualified");
+                }
+                self.finalized = true;
+            }
+            Operation::FinalizeAfterSealedProof { view } => {
+                adapter.verify_view(cache, view, at)?;
+                ensure!(at >= close, "V1 component early sealed Finalize");
+                self.check_revisions(adapter, view, cutoff)?;
+                if self.quality == Quality::Active
+                    && self.next_slot == labels.len()
                     && adapter.timely_terminal_at(plan.date, view.source_transaction)
                     && self
                         .engines

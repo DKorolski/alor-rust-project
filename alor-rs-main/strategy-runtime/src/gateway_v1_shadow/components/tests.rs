@@ -4,7 +4,7 @@ use crate::gateway_v1_shadow::{tests as f, RequiredWindow, Snapshot, StreamRow};
 use crate::shadow_calendar::{Definition, SCHEMA};
 
 #[cfg(feature = "shadow-oi-http")]
-mod oi_tests;
+pub(super) mod oi_tests;
 
 fn fixture() -> Value {
     serde_json::from_slice(include_bytes!(

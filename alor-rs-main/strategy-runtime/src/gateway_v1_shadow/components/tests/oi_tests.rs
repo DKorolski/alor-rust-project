@@ -47,7 +47,11 @@ impl Transport for FixtureResponse {
                 "data":[["RFUD","IMOEXF",p["from"],100],["RFUD","IMOEXF",p["till"],self.previous]]}})).unwrap() }
     }
 }
-async fn capture(root: &Path, p: &Plan, previous: u64) {
+pub(in crate::gateway_v1_shadow::components) async fn capture(
+    root: &Path,
+    p: &Plan,
+    previous: u64,
+) {
     let cal = p.validate().unwrap();
     let oi = shadow_oi::Plan::new(&cal, p.date, &p.model_sha256).unwrap();
     let utc = DateTime::from_timestamp(cal.bounds_utc(p.date).unwrap().0 - 600, 0).unwrap();
