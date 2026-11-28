@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod adapter;
+pub mod components;
 mod contract;
 pub mod pair;
 pub mod redis_source;

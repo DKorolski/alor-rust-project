@@ -1,7 +1,9 @@
 # USDRUBF H4/W4 R2a: Admission Proposal
 
 Date: 2026-11-28. Accepted source `35a40206`, Source ID `b14c6e734330`.
-Status: PREPARED, NOT ADMITTED. No installation/start authorization is implied.
+Status: ACTUAL TARGET PINNED, NOT ADMITTED. No model installation/start
+authorization is implied. The separately accepted DSVD source-only launch
+continues 24/7 and is not waiting for this admission.
 
 ## Candidate Identity
 
@@ -50,10 +52,13 @@ Before requesting numerical admission require all of the following:
 6. Separate owner decision for the exact final target-pinned plan, generation,
    first prospective session and admission hash before its 07:00 cutoff.
 
-Draft shape validation is not target attestation. A zero target-manifest hash,
-false authorization, empty owner and zero issued timestamp MUST remain in the
-preparation templates. Replace these only in the separately approved final
-artifact; never manufacture a usable admission just to validate configuration.
+Draft shape validation is not target attestation. Keep the original unpinned
+draft immutable, including its zero target-manifest hash. A separate actual
+target-pinned plan now matches the deployed target manifest, native artifact,
+terminal/coverage and frozen H4/W4 model hashes; native typed validation passed.
+It contains no grant. False authorization, empty owner and zero issued timestamp
+remain in the unsigned admission template until separate approval. Never
+manufacture a usable admission just to validate configuration.
 
 ## Dated Proposal
 
@@ -70,6 +75,15 @@ Excluded diagnostic/test dates still consume raw source/snapshot capacity:
 reserve all possible M10 labels on those dates, not zero merely because they
 cannot trade or become anchors. Reforecast from actual target counts before
 admission; do not silently discard raw observations to make the budget fit.
+
+28-November readback: 407 source bars / 101 retained reader bars per source,
+zero revisions and terminal outcomes at that observation. Conservative dated
+projection: 3514 source / 3207 reader bars through 30 December, including all
+remaining raw test slots and reserved service/headroom labels. Source warning
+3277 may be reached in the full test-slot scenario; review before 3686, hard
+reader snapshot bound 4096. Do not interpret a source warning as permission to
+stop its accepted 24/7 collection automatically. Reforecast/review model
+admission and retention first. Audit/outcome limits remain 2048/4096.
 
 Target 20 common clean sessions, at most 22 regular-session attempts through
 30 December. This horizon includes the amended 5/6 December DSVD; 28/29 November

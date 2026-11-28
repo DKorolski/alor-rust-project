@@ -6,6 +6,63 @@ evidence ACCEPTED. No additional general source-development/review cycle is
 required for those unchanged bytes. This plan grants no installation, start,
 model admission, live replacement, merge or push.
 
+## Current Operational Baseline
+
+The separately authorized source-only installation/launch of both DSVD-capable
+cohorts on 28 November has been accepted. Both continue 24/7 on unchanged
+`35a40206` native gateway release bytes. This supersedes the source-launch
+proposal status below, not any of the independent model-admission gates.
+No gateway development or general review is requested by this follow-up.
+
+The USDRUBF proposal is now pinned to the actual sealed target manifest and
+normal accepted R2a release. Native typed plan/model/policy/target validation
+passed without constructing a broker/Redis client or issuing a grant. The
+conditional first numerical date remains 1 December, subject to its own first
+qualifying 30 November EOD, natural night recovery, G3 and separate owner GO.
+No numerical model was installed or started.
+
+Actual readback currently has 407 source bars and 101 bars in the proposed
+27-November-onwards numerical view per instrument. Reforecast through
+30 December is 3514 source / 3207 reader bars in the conservative test-slot
+case, versus the unchanged 4096 limit. This is not an observed daily growth
+rate or qualification of the future IMO component worker. Recompute after the
+test weekend, each eligible EOD and any revision burst; do not auto-trim or
+relax deadlines. Private operational records retain exact target hashes,
+counts, memory/AOF data and the dated computation.
+
+## Measured G3 Result
+
+Owned real-Redis campaign-sized measurements are complete for accepted R2a.
+Two concurrent instruments, 3368 retained bars per instrument, nonzero audit
+and outcome indexes, native Linux and unchanged normal release bytes:
+
+| Measurement | USDRUBF | IMOEXF |
+| --- | --- | --- |
+| Two cold process launches to verified Ready **and first tick**, seconds | 150.173 / 155.632 | 146.179 / 152.092 |
+| Warm reconnect, same PID, no full WAL replay, seconds | 5.219 | 5.165 |
+| Additional active poll/validate/source+model commit/tick samples | 2448 | 2448 |
+| Active full-path empirical p99, seconds | 0.551 | 0.554 |
+| Active full-path maximum, seconds | 1.265 | 1.262 |
+
+Both cold values are separate complete launch-to-tick attempts, NOT a split
+between Ready and tick. There is no statistical tail guarantee from two cold
+attempts. The original exact-release 60-sample steady observation used a
+completed model campaign; it must not be called active-model latency. The new
+active supplement measures real Instant/Redis/fsync time through the same
+accepted runtime core in an instrumented native fixture with synthetic ingress
+and model clocks. It is not a prospective source session or broker-network
+latency measurement. Each scope and raw sample hash is retained privately.
+
+The first active supplement attempt used a stale auxiliary Cargo test cache
+and is explicitly NOT credited. Its bounded fixtures were cleaned up; a fresh
+auxiliary runtime-package rebuild produced the successful measurement. No
+gateway source fix, release replacement, production restart, deadline waiver
+or model installation was involved. Protected before/after inventories match.
+Measured WAL allocation was about 102.2/95.6 MiB and 19156 inodes per instrument,
+within the proposed 512 MiB/50000-inode reserve. This does not qualify the new
+three-arm IMO component worker or OI collector. G3 performance gates PASS;
+own qualifying EOD/night recovery and separate numerical admission remain open.
+
 ## Independent Tracks
 
 1. Preinstall/preflight two NEW DSVD-capable source cohorts, USDRUBF and IMOEXF,

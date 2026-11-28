@@ -5,6 +5,26 @@ The accepted source and USDRUBF pair need no additional general development.
 This is a scoped future worker integration, not a new live strategy kind or
 permission to deploy. Collect IMOEXF V1 data independently while it is prepared.
 
+## Implementation Progress
+
+The first V1-facing **single-session numerical core** is implemented separately
+in `gateway_v1_shadow::components`. It uses the durable Adapter input view,
+verified post-cutoff read/barrier, original source IDs/clocks, independent AA/AB
+contexts and the unchanged frozen component kernels. It has staged three-arm
+WAL/output/checkpoint replay, immutable one-time OI capture, deadline-local
+incomplete days and Finalize-time consumed-field revision checks through PAUSE.
+Recovery bars may project to historical context, never to forward Live input.
+
+This is NOT yet a multi-day worker, CLI, installation or model admission.
+The remaining critical line is a dated campaign coordinator, separate admission
+contract, durable-time seals before any output/count publication,
+post-Finalize analytical flags, read-only executable/sandbox and native
+campaign-sized performance qualification for this new worker. The accepted R2a
+G3 results must not be relabelled as qualification of this different worker.
+AA/AB do not wait for OI qualification; missing/invalid OI only closes NEW BO in
+the OI arm. Gate validity and price-session quality are independent outputs.
+See [single-session core contract](gateway-v1-imo-component-core-2026-11-28.md).
+
 ## Frozen Scope
 
 | Arm | MR context | BO context | OI |
