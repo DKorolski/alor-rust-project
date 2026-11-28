@@ -50,6 +50,15 @@ is 24/7 and its allowed process start is independent of the first qualifying
 terminal date and the numerical worker's future pre-open cutoff. Unqualified
 dates/partial first days remain diagnostic; they are not retroactive clean days.
 
+Do not reuse a dated/hash-bound canary launcher unchanged. In particular, an
+unconditional `gateway_ready=true` / Runtime `LiveReady` requirement on control
+models can accidentally block a legitimate off-session source start. Compare
+baseline WS/ACK/history/health and continuous identities; separate operational
+degradation from expected closed-session model blocking. Explicitly pin every
+transport stream/source/consumer group/lock rather than accepting portfolio
+defaults. Normal broker account-event snapshots are not command/order emission;
+the latter counters and command ingress must remain zero.
+
 Keep 4096/2048/4096 snapshot bar/audit/outcome bounds and 12000 accepted local
 bars unchanged. Forecast bootstrap, every regular/DSVD/optional label, retained
 indexes, revisions, real blocks/inodes and transaction growth to the chosen end.
