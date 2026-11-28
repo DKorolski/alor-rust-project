@@ -53,6 +53,9 @@ dates/partial first days remain diagnostic; they are not retroactive clean days.
 Keep 4096/2048/4096 snapshot bar/audit/outcome bounds and 12000 accepted local
 bars unchanged. Forecast bootstrap, every regular/DSVD/optional label, retained
 indexes, revisions, real blocks/inodes and transaction growth to the chosen end.
+Include raw diagnostic/test-date slots even when they are not model context.
+Source retention and a separately pinned reader starting prefix have different
+counts; neither is permission to mutate an already accepted prefix.
 Warn at 80%, plan stop/review before 90%. No automatic trim, reset, rotation,
 limit increase, extension or promotion. Source collection survives model budget
 completion; stop the pair reader before its own retained-input bounds.

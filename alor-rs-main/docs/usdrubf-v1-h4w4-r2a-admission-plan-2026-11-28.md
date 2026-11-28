@@ -62,6 +62,15 @@ source terminal 30 November and a conditional first numerical date 1 December.
 If prerequisite evidence or operator GO is not ready, defer the first numerical
 date explicitly; do not use diagnostic late start or backdate a grant.
 
+Source bootstrap and numerical retained view are distinct. For the proposed
+1 December start, the two required preceding regular sessions are 27 and
+30 November. The reader may retain from 27 November while the source collects
+from 24 November. This is a bounded initial view, not ongoing context pruning.
+Excluded diagnostic/test dates still consume raw source/snapshot capacity:
+reserve all possible M10 labels on those dates, not zero merely because they
+cannot trade or become anchors. Reforecast from actual target counts before
+admission; do not silently discard raw observations to make the budget fit.
+
 Target 20 common clean sessions, at most 22 regular-session attempts through
 30 December. This horizon includes the amended 5/6 December DSVD; 28/29 November
 test data is excluded. December 31 and any January continuation are NOT approved
