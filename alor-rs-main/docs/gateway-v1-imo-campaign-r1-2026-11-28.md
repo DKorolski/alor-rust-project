@@ -64,8 +64,10 @@ economic records. Transient transport PAUSE and ordinary expiry are not a
 gateway failure: the source continues, the bad date is retained, and the next
 eligible date is considered. No timestamp relabelling or fabricated Live input.
 
-A timely native terminal fact must be observed and its model proof sealed by
-the terminal deadline. Learning an old timely fact on the next morning cannot
+A timely native terminal fact must be observed and its model proof payload
+observed durable by the terminal deadline. Its matching seal must be committed
+before publication; the seal attests the post-payload-fsync observation, not
+the completion time of its own fsync. Learning an old timely fact on the next morning cannot
 manufacture a clean date. Conversely, a previously sealed timely proof allows
 Finalize after restart/PAUSE, with a current durable source view rechecking
 pre-cutoff consumed H/L and terminal C revisions, including previous2 C.
@@ -101,8 +103,12 @@ Active timings exclude idle/completed ticks. Normal release cold measurements
 include complete WAL restore, retained-prefix verification and first successful
 Ready/tick. Redis recovery reuses the same worker PID and generation.
 The normal worker has no clock override or fixture credential route.
+The owned Redis fixture waits for successful PING after AOF loading, not merely
+a connected socket. Its controlled seven-second outage exceeds the worker poll
+period and exercises a genuine PAUSE; it does not change any model deadline.
 
-Keep existing 4096/2048/4096 reader bounds, 12000/64MiB ingress and per-log
+Keep existing 4096/2048/4096 reader bounds, 10000 raw ingress records plus 128
+barriers within the 64MiB ingress byte bound, and per-log
 20000/256MiB limits. Analytical flags have a 4096-record bound. Capacity review
 must include source/reader retention separately, all three arms, source and
 model journals/seals, output, audit/outcome indexes, blocks/inodes and RSS.

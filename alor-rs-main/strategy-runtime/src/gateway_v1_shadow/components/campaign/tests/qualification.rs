@@ -63,9 +63,16 @@ impl Server {
         .unwrap()
     }
     async fn admin(&self) -> redis::aio::MultiplexedConnection {
-        for _ in 0..200 {
-            if let Ok(c) = self.client(false).get_multiplexed_async_connection().await {
-                return c;
+        for _ in 0..1500 {
+            if let Ok(mut c) = self.client(false).get_multiplexed_async_connection().await {
+                // A connected socket does not prove that AOF loading has finished.
+                if redis::cmd("PING")
+                    .query_async::<_, String>(&mut c)
+                    .await
+                    .is_ok_and(|v| v == "PONG")
+                {
+                    return c;
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -75,6 +82,8 @@ impl Server {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
         let _ = fs::remove_file(&self.socket);
+        // Keep this owned fault longer than the normal worker's five-second poll.
+        tokio::time::sleep(Duration::from_secs(7)).await;
         self.child = Self::spawn(&self.root, &self.socket);
     }
 }
