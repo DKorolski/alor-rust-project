@@ -138,6 +138,10 @@ struct Attempt {
     server_date: Option<String>,
     response_complete: bool,
     failure: Option<FetchFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    additional_root_ca_sha256: Option<String>,
     response_sha256: String,
     response_bytes: usize,
     validation: Option<Reason>,
@@ -256,6 +260,13 @@ fn load_with_reader(
             "selected attempt changed"
         );
         let a: Attempt = serde_json::from_slice(&bytes)?;
+        ensure!(
+            a.failure_detail.as_ref().is_none_or(|v| v.len() <= 1024)
+                && a.additional_root_ca_sha256
+                    .as_ref()
+                    .is_none_or(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())),
+            "invalid optional OI transport audit metadata"
+        );
         ensure!(
             a.plan == *plan
                 && a.number == n
@@ -601,6 +612,8 @@ pub async fn collect<C: Clock, T: Transport, D: Disk>(
             server_date: response.server_date,
             response_complete: complete,
             failure: response.failure,
+            failure_detail: None,
+            additional_root_ca_sha256: None,
             response_sha256: digest(&response.body),
             response_bytes: response.body.len(),
             validation: captured.as_ref().map(|c| c.capture.evaluation.reason),

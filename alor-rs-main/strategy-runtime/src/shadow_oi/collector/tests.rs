@@ -5,6 +5,8 @@ use crate::shadow_calendar::{Definition, Session, SessionKind, SCHEMA};
 use io::{IssTransport, Response, SystemDisk};
 use serde_json::json;
 
+mod audit_compat;
+
 fn plan() -> Plan {
     let calendar = Calendar::new(Definition {
         schema_version: SCHEMA.into(),
