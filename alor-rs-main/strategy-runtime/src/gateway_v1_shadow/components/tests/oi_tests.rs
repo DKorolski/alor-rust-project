@@ -44,7 +44,8 @@ impl Transport for FixtureResponse {
         let p = plan.request_params();
         Response { status:Some(200),server_date:Some(self.server_date.clone()),failure:None,
             body:serde_json::to_vec(&json!({"history":{"columns":["BOARDID","SECID","TRADEDATE","OPENPOSITION"],
-                "data":[["RFUD","IMOEXF",p["from"],100],["RFUD","IMOEXF",p["till"],self.previous]]}})).unwrap() }
+                "data":[["RFUD","IMOEXF",p["from"],100],["RFUD","IMOEXF",p["till"],self.previous]]}})).unwrap(),
+            ..Response::default() }
     }
 }
 pub(in crate::gateway_v1_shadow::components) async fn capture(
