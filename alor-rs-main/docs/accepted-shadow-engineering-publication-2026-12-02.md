@@ -53,7 +53,8 @@ valid for those exact artifacts. Publication does not reopen G1/G2/G3, run a new
 campaign-sized load test or authorize a new native deployment. Combined-source
 checks are recorded separately from historical native test counts.
 
-Standard source checks from the workspace directory:
+Standard source checks from the workspace directory. Python scripts require
+Python 3.11+ (`tomllib`); select that interpreter explicitly on older macOS hosts:
 
 ```sh
 cargo fmt --all -- --check
