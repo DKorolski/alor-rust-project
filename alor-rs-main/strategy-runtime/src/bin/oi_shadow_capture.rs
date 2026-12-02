@@ -23,7 +23,8 @@ async fn main() -> Result<()> {
         ensure!(reading.healthy(), "native host clock failed OI bounds");
         return Ok(());
     }
-    let mut transport = IssTransport::new().context("read-only ISS client setup")?;
+    let mut transport =
+        IssTransport::with_tls(&config.tls).context("read-only ISS client setup")?;
     if args[0] == "probe" {
         let report = diagnostic::probe(&plan, &mut SystemClock::default(), &mut transport).await?;
         println!("{}", serde_json::to_string(&report)?);

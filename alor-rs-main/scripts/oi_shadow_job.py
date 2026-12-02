@@ -16,6 +16,7 @@ MSK = dt.timezone(dt.timedelta(hours=3))
 MODEL = 'a469365d54844879ed63108bc99d45be18ace95d261627b57a94ceb1a4c18135'
 MAX_CONFIG = 262144
 MAX_OUTPUT = 6 * 1024 * 1024
+MAX_ROOT_CA = 16 * 1024
 
 
 def sha(raw):
@@ -75,6 +76,19 @@ def utc_now():
     return dt.datetime.now(dt.timezone.utc)
 
 
+def tls_pin(config):
+    tls = config.get('tls', {})
+    if not isinstance(tls, dict) or set(tls) - {'additional_root_ca'}:
+        raise ValueError('unsupported OI TLS configuration')
+    root = tls.get('additional_root_ca')
+    if root is None:
+        return None
+    path = pin(root)
+    if len(read_file(path, root['sha256'])) > MAX_ROOT_CA:
+        raise ValueError('additional root CA size bound')
+    return root
+
+
 def load_release(path, expected):
     if not re.fullmatch('[0-9a-f]{64}', expected):
         raise ValueError('explicit release SHA256 required')
@@ -92,8 +106,11 @@ def load_release(path, expected):
     dates = spec['configs']
     if not isinstance(dates, dict) or not 1 <= len(dates) <= 20:
         raise ValueError('bounded reviewed dates required')
+    roots = set()
     for day, config_pin in [*dates.items(), (None, spec['probe_config'])]:
         config = parse(read_file(pin(config_pin)))
+        root = tls_pin(config)
+        roots.add(None if root is None else (root['path'], root['sha256']))
         if (config.get('model_sha256') != MODEL or config.get('store_root') != str(store)
                 or config.get('calendar_path') != spec['calendar']['path']
                 or config.get('calendar_pin', {}).get('artifact_sha256') != spec['calendar']['sha256']):
@@ -101,6 +118,8 @@ def load_release(path, expected):
         chosen = dt.date.fromisoformat(config['decision_date'])
         if chosen.isoformat() != config['decision_date'] or (day is not None and day != chosen.isoformat()):
             raise ValueError('dated config mismatch')
+    if len(roots) != 1:
+        raise ValueError('all dated configs and probe must use the same pinned TLS trust')
     return spec
 
 
@@ -146,6 +165,25 @@ def in_window(now):
     return start <= local and local + dt.timedelta(seconds=10) <= end
 
 
+def transport_failure(spec, mode, plan, result):
+    if not isinstance(result, dict):
+        return None
+    if mode == 'probe':
+        record = result
+    else:
+        number = result.get('attempts_used', 0)
+        if result.get('status') != 'source_unavailable' or not isinstance(number, int) or not 1 <= number <= 6:
+            return None
+        path = Path(spec['store_root']) / 'attempts' / plan['decision_date'] / f'{number}.json'
+        record = parse(read_file(path))
+        if record.get('plan') != plan or record.get('number') != number:
+            raise ValueError('transport diagnostic attempt identity mismatch')
+    if record.get('failure') is None:
+        return None
+    detail = record.get('failure_detail')
+    return dict(kind=record['failure'], detail=detail[:1024] if isinstance(detail, str) else None)
+
+
 def execute(manifest, expected, mode):
     if mode not in ('run', 'probe'):
         raise ValueError('unsupported job mode')
@@ -186,11 +224,17 @@ def execute(manifest, expected, mode):
                    captured_at_utc=utc_now().isoformat(), native_returncode=code,
                    models_connected=False, order_emission_allowed=False,
                    okay=okay, result=result, stderr=error)
+    root = tls_pin(config_data)
+    payload['additional_root_ca_sha256'] = root['sha256'] if root else None
+    failure = transport_failure(spec, mode, plan, result)
+    payload['transport_failure'] = failure
     saved = report(spec, payload)
     values = result if isinstance(result, dict) else {}
     return dict(event='oi_capture_finished', mode=mode, date_msk=plan['decision_date'],
                 okay=okay, report=str(saved), status=values.get('status'),
                 data_gate_allow_only=values.get('allow_new_bo'),
+                transport_failure=failure,
+                additional_root_ca_sha256=payload['additional_root_ca_sha256'],
                 models_connected=False, order_emission_allowed=False), 0 if okay else 1
 
 

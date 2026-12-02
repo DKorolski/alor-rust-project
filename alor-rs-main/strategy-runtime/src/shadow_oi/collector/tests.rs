@@ -144,6 +144,7 @@ fn response(prior: u64) -> Response {
             "data": [["RFUD", "IMOEXF", "2026-11-12", 100], ["RFUD", "IMOEXF", "2026-11-13", prior]]
         }}))
         .unwrap(),
+        ..Response::default()
     }
 }
 fn network_failure() -> Response {
@@ -152,6 +153,7 @@ fn network_failure() -> Response {
         server_date: None,
         body: vec![],
         failure: Some(FetchFailure::Network),
+        ..Response::default()
     }
 }
 
@@ -638,6 +640,57 @@ fn fixed_iss_request_is_get_only_has_exact_dates_and_no_auth_headers() {
     assert!(request.headers().get(reqwest::header::COOKIE).is_none());
     assert!(transport.request(&p, Duration::ZERO).is_err());
     assert!(transport.request(&p, Duration::from_secs(31)).is_err());
+}
+
+#[tokio::test]
+async fn tls_failure_is_audited_fail_closed_and_never_replaced_by_a_later_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let p = plan();
+    let responses = (0..4)
+        .map(|_| Response {
+            failure: Some(FetchFailure::Tls),
+            failure_detail: Some("invalid peer certificate: UnknownIssuer".into()),
+            additional_root_ca_sha256: Some("c".repeat(64)),
+            ..Response::default()
+        })
+        .collect();
+    let mut transport = FakeTransport::new(responses);
+    let q = collect(
+        root.path(),
+        &p,
+        &Policy::default(),
+        &mut FakeClock::new(),
+        &mut transport,
+        &mut FakeDisk::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(q.status, Status::SourceUnavailable);
+    assert!(!q.allow_new_bo());
+    assert_eq!(transport.calls, 4);
+    let bytes = std::fs::read(attempt_directory(root.path(), &p).join("4.json")).unwrap();
+    let attempt: Attempt = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(attempt.failure, Some(FetchFailure::Tls));
+    assert!(attempt.failure_detail.unwrap().contains("UnknownIssuer"));
+    assert_eq!(attempt.additional_root_ca_sha256, Some("c".repeat(64)));
+    let before = std::fs::read(qualification_path(root.path(), &p)).unwrap();
+    let mut no_calls = FakeTransport::new(vec![]);
+    let restored = collect(
+        root.path(),
+        &p,
+        &Policy::default(),
+        &mut FakeClock::new(),
+        &mut no_calls,
+        &mut FakeDisk::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.status, Status::SourceUnavailable);
+    assert_eq!(no_calls.calls, 0);
+    assert_eq!(
+        std::fs::read(qualification_path(root.path(), &p)).unwrap(),
+        before
+    );
 }
 
 #[test]

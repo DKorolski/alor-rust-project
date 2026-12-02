@@ -15,6 +15,7 @@ use crate::shadow_calendar::{ArtifactPin, Calendar};
 pub mod diagnostic;
 pub mod io;
 pub mod snapshot;
+pub mod tls;
 use io::{Clock, ClockReading, Disk, DiskUsage, EvidenceKind, FetchFailure, Transport};
 
 const COMMIT_RESERVE_SECONDS: i64 = 10;
@@ -79,12 +80,15 @@ pub struct Config {
     pub model_sha256: String,
     pub store_root: PathBuf,
     pub policy: Policy,
+    #[serde(default)]
+    pub tls: tls::TlsConfig,
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let config: Self = serde_json::from_slice(&read_bounded(path)?)?;
         config.policy.validate()?;
+        config.tls.validate()?;
         ensure!(
             config.calendar_path.is_absolute() && config.store_root.is_absolute(),
             "absolute collector paths required"
@@ -562,10 +566,9 @@ pub async fn collect<C: Clock, T: Transport, D: Disk>(
         let response = match tokio::time::timeout(timeout, transport.get(plan, timeout)).await {
             Ok(response) => response,
             Err(_) => io::Response {
-                status: None,
-                server_date: None,
-                body: vec![],
                 failure: Some(FetchFailure::Timeout),
+                failure_detail: Some("outer HTTP timeout".into()),
+                ..io::Response::default()
             },
         };
         ensure!(
@@ -612,8 +615,8 @@ pub async fn collect<C: Clock, T: Transport, D: Disk>(
             server_date: response.server_date,
             response_complete: complete,
             failure: response.failure,
-            failure_detail: None,
-            additional_root_ca_sha256: None,
+            failure_detail: response.failure_detail,
+            additional_root_ca_sha256: response.additional_root_ca_sha256,
             response_sha256: digest(&response.body),
             response_bytes: response.body.len(),
             validation: captured.as_ref().map(|c| c.capture.evaluation.reason),

@@ -27,6 +27,8 @@ pub struct Probe {
     pub server_date: Option<String>,
     pub server_date_fresh: bool,
     pub failure: Option<FetchFailure>,
+    pub failure_detail: Option<String>,
+    pub additional_root_ca_sha256: Option<String>,
     pub schema_error: Option<Reason>,
     pub prior_oi: Option<f64>,
     pub prior2_oi: Option<f64>,
@@ -83,6 +85,8 @@ fn inspect(
         server_date: response.server_date,
         server_date_fresh,
         failure: response.failure,
+        failure_detail: response.failure_detail,
+        additional_root_ca_sha256: response.additional_root_ca_sha256,
         schema_error: values.err(),
         prior_oi,
         prior2_oi,
@@ -137,6 +141,7 @@ mod tests {
                          ["RFUD", "IMOEXF", "2026-11-19", 90]]
             }}))
             .unwrap(),
+            ..Response::default()
         };
         (plan, start, end, response)
     }

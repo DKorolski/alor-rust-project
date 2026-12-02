@@ -1,3 +1,4 @@
+use std::error::Error;
 use std::future::Future;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -7,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::super::{Plan, HISTORY_URL, MAX_BYTES};
+use super::tls::TlsConfig;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -143,17 +145,20 @@ impl Clock for SystemClock {
 #[serde(rename_all = "snake_case")]
 pub enum FetchFailure {
     Timeout,
+    Tls,
     Network,
     BodyTooLarge,
     IncompleteBody,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Response {
     pub status: Option<u16>,
     pub server_date: Option<String>,
     pub body: Vec<u8>,
     pub failure: Option<FetchFailure>,
+    pub failure_detail: Option<String>,
+    pub additional_root_ca_sha256: Option<String>,
 }
 
 pub trait Transport {
@@ -162,19 +167,31 @@ pub trait Transport {
 
 pub struct IssTransport {
     client: reqwest::Client,
+    additional_root_ca_sha256: Option<String>,
 }
 
 impl IssTransport {
     pub fn new() -> Result<Self> {
+        Self::with_tls(&TlsConfig::default())
+    }
+
+    pub fn with_tls(tls: &TlsConfig) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .user_agent("alor-imoexf-readonly-oi-shadow/1");
+        if let Some(certificate) = tls.certificate()? {
+            builder = builder.add_root_certificate(certificate);
+        }
         Ok(Self {
-            client: reqwest::Client::builder()
-                .https_only(true)
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(30))
-                .user_agent("alor-imoexf-readonly-oi-shadow/1")
-                .build()?,
+            client: builder.build()?,
+            additional_root_ca_sha256: tls
+                .additional_root_ca
+                .as_ref()
+                .map(|pin| pin.sha256.clone()),
         })
     }
 
@@ -192,32 +209,76 @@ impl IssTransport {
     }
 }
 
+fn nested_error<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+    if let Some(inner) = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.get_ref())
+    {
+        Some(inner)
+    } else {
+        error.source()
+    }
+}
+
+fn contains_tls_error(mut error: &(dyn Error + 'static)) -> bool {
+    for _ in 0..8 {
+        if error.is::<rustls::Error>() {
+            return true;
+        }
+        let Some(source) = nested_error(error) else {
+            return false;
+        };
+        error = source;
+    }
+    false
+}
+
+fn bounded_error_detail(mut error: &(dyn Error + 'static)) -> String {
+    let mut messages = Vec::new();
+    for _ in 0..8 {
+        messages.push(error.to_string());
+        let Some(source) = nested_error(error) else {
+            break;
+        };
+        error = source;
+    }
+    messages
+        .join(": ")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(1024)
+        .collect()
+}
+
 impl Transport for IssTransport {
     async fn get(&mut self, plan: &Plan, timeout: Duration) -> Response {
         let request = match self.request(plan, timeout) {
             Ok(request) => request,
-            Err(_) => {
+            Err(error) => {
                 return Response {
-                    status: None,
-                    server_date: None,
-                    body: vec![],
                     failure: Some(FetchFailure::Network),
+                    failure_detail: Some(bounded_error_detail(error.as_ref())),
+                    additional_root_ca_sha256: self.additional_root_ca_sha256.clone(),
+                    ..Response::default()
                 }
             }
         };
         let mut response = match self.client.execute(request).await {
             Ok(response) => response,
             Err(error) => {
+                let error = error.without_url();
                 return Response {
-                    status: None,
-                    server_date: None,
-                    body: vec![],
                     failure: Some(if error.is_timeout() {
                         FetchFailure::Timeout
+                    } else if contains_tls_error(&error) {
+                        FetchFailure::Tls
                     } else {
                         FetchFailure::Network
                     }),
-                }
+                    failure_detail: Some(bounded_error_detail(&error)),
+                    additional_root_ca_sha256: self.additional_root_ca_sha256.clone(),
+                    ..Response::default()
+                };
             }
         };
         let mut result = Response {
@@ -229,6 +290,8 @@ impl Transport for IssTransport {
                 .map(str::to_owned),
             body: vec![],
             failure: None,
+            failure_detail: None,
+            additional_root_ca_sha256: self.additional_root_ca_sha256.clone(),
         };
         loop {
             match response.chunk().await {
@@ -244,16 +307,43 @@ impl Transport for IssTransport {
                 }
                 Ok(None) => break,
                 Err(error) => {
+                    let error = error.without_url();
                     result.failure = Some(if error.is_timeout() {
                         FetchFailure::Timeout
                     } else {
                         FetchFailure::IncompleteBody
                     });
+                    result.failure_detail = Some(bounded_error_detail(&error));
                     break;
                 }
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn tls_certificate_errors_are_distinct_even_when_wrapped_in_io_errors() {
+        let error = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        assert!(contains_tls_error(&error));
+        let wrapped = std::io::Error::other(error);
+        assert!(contains_tls_error(&wrapped));
+        assert!(bounded_error_detail(&wrapped).contains("UnknownIssuer"));
+        assert!(!contains_tls_error(&std::io::Error::other(
+            "DNS lookup failed"
+        )));
+    }
+
+    #[test]
+    fn transport_details_are_bounded_and_do_not_emit_control_characters() {
+        let error = std::io::Error::other(format!("DNS\n\u{1b}{}", "x".repeat(4096)));
+        let detail = bounded_error_detail(&error);
+        assert_eq!(detail.chars().count(), 1024);
+        assert!(!detail.chars().any(char::is_control));
     }
 }
 

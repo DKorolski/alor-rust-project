@@ -43,7 +43,8 @@ impl Transport for FixedResponse {
         let params = plan.request_params();
         Response { status:Some(200), server_date:Some(self.server_date.clone()), failure:None,
             body:serde_json::to_vec(&json!({"history":{"columns":["BOARDID","SECID","TRADEDATE","OPENPOSITION"],
-                "data":[["RFUD","IMOEXF",params["from"],100],["RFUD","IMOEXF",params["till"],self.prior_oi]]}})).unwrap() }
+                "data":[["RFUD","IMOEXF",params["from"],100],["RFUD","IMOEXF",params["till"],self.prior_oi]]}})).unwrap(),
+            ..Response::default() }
     }
 }
 async fn captured(root: &Path, spec: &Spec) {

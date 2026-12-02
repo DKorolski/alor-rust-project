@@ -35,6 +35,8 @@ class JobTests(unittest.TestCase):
     def write(self, name, value):
         path = self.root / name
         raw = json.dumps(value).encode()
+        if path.exists():
+            path.chmod(0o644)
         path.write_bytes(raw)
         path.chmod(0o444)
         return dict(path=str(path), sha256=job.sha(raw))
@@ -56,6 +58,24 @@ class JobTests(unittest.TestCase):
     def execute(self, mode='run'):
         with patch.object(job, 'utc_now', return_value=self.now), patch.object(job, 'native', self.fake_native):
             return job.execute(self.manifest['path'], self.manifest['sha256'], mode)
+
+    def add_tls(self):
+        path = self.root / 'root.crt'
+        path.write_bytes(b'public fixture; PEM parsing belongs to the native client')
+        path.chmod(0o444)
+        root = dict(path=str(path), sha256=job.sha(path.read_bytes()))
+        for name, config_pin in [('collect.json', self.config), ('probe.json', self.probe)]:
+            data = json.loads(Path(config_pin['path']).read_text())
+            data['tls'] = dict(additional_root_ca=root)
+            pin = self.write(name, data)
+            if name == 'collect.json':
+                self.config = pin
+                self.spec['configs']['2026-11-23'] = pin
+            else:
+                self.probe = pin
+                self.spec['probe_config'] = pin
+        self.manifest = self.write('release.json', self.spec)
+        return root
 
     def test_timely_collect_is_dated_and_not_model_connected(self):
         output, code = self.execute()
@@ -129,6 +149,80 @@ class JobTests(unittest.TestCase):
             output, code = job.execute(self.manifest['path'], self.manifest['sha256'], 'probe')
         self.assertEqual(code, 1)
         self.assertFalse(output['okay'])
+
+    def test_pinned_additional_ca_is_audited_without_modifying_model_or_order_policy(self):
+        root = self.add_tls()
+        output, code = self.execute()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, ['plan', 'clock', 'collect'])
+        self.assertEqual(output['additional_root_ca_sha256'], root['sha256'])
+        saved = json.loads(Path(output['report']).read_text())
+        self.assertEqual(saved['additional_root_ca_sha256'], root['sha256'])
+        self.assertFalse(saved['models_connected'])
+        self.assertFalse(saved['order_emission_allowed'])
+
+    def test_tampered_or_writable_ca_fails_before_native_or_http(self):
+        root = self.add_tls()
+        path = Path(root['path'])
+        path.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, 'writable'):
+            self.execute()
+        path.chmod(0o644)
+        path.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+            self.execute()
+        self.assertEqual(self.calls, [])
+
+    def test_mixed_probe_and_dated_ca_policies_are_not_silently_accepted(self):
+        self.add_tls()
+        data = json.loads(Path(self.probe['path']).read_text())
+        data.pop('tls')
+        self.spec['probe_config'] = self.write('probe.json', data)
+        self.manifest = self.write('release.json', self.spec)
+        with self.assertRaisesRegex(ValueError, 'same pinned TLS trust'):
+            self.execute()
+        self.assertEqual(self.calls, [])
+
+    def test_tls_bypass_setting_and_oversize_ca_are_rejected(self):
+        root = self.add_tls()
+        path = Path(root['path'])
+        path.chmod(0o644)
+        path.write_bytes(b'x' * (job.MAX_ROOT_CA + 1))
+        root['sha256'] = job.sha(path.read_bytes())
+        with self.assertRaisesRegex(ValueError, 'size bound'):
+            job.tls_pin(dict(tls=dict(additional_root_ca=root)))
+        with self.assertRaisesRegex(ValueError, 'unsupported OI TLS'):
+            job.tls_pin(dict(tls=dict(danger_accept_invalid_certs=True)))
+
+    def test_tls_failure_is_visible_but_diagnostic_probe_cannot_authorize_bo(self):
+        original = self.fake_native
+
+        def native(*args):
+            code, data, error = original(*args)
+            if args[1] == 'probe':
+                data.update(passed=False, failure='tls', failure_detail='invalid certificate: UnknownIssuer')
+                return 1, data, 'diagnostic probe failed'
+            return code, data, error
+
+        with patch.object(job, 'native', native), patch.object(job, 'utc_now', return_value=self.now):
+            output, code = job.execute(self.manifest['path'], self.manifest['sha256'], 'probe')
+        self.assertEqual(code, 1)
+        self.assertEqual(output['transport_failure']['kind'], 'tls')
+        self.assertFalse(output['data_gate_allow_only'])
+        self.assertEqual(list((self.root / 'store').iterdir()), [])
+
+    def test_failed_collect_reads_exact_attempt_diagnostic_without_rewriting_evidence(self):
+        plan = dict(decision_date='2026-11-23', profile_id='IMO_AB_OI', model_sha256=job.MODEL)
+        directory = self.root / 'store' / 'attempts' / '2026-11-23'
+        directory.mkdir(parents=True)
+        path = directory / '1.json'
+        raw = json.dumps(dict(plan=plan, number=1, failure='tls', failure_detail='UnknownIssuer')).encode()
+        path.write_bytes(raw)
+        result = dict(status='source_unavailable', attempts_used=1)
+        self.assertEqual(job.transport_failure(self.spec, 'run', plan, result)['kind'], 'tls')
+        self.assertEqual(path.read_bytes(), raw)
+        with self.assertRaisesRegex(ValueError, 'identity mismatch'):
+            job.transport_failure(self.spec, 'run', dict(plan, model_sha256='changed'), result)
 
 
 if __name__ == '__main__':

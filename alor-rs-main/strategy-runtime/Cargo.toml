@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-shadow-oi-http = ["dep:reqwest", "dep:libc"]
+shadow-oi-http = ["dep:reqwest", "dep:libc", "dep:rustls"]
 
 [[bin]]
 name = "oi_shadow_capture"
@@ -22,6 +22,7 @@ libc = { version = "0.2", optional = true }
 parking_lot = { workspace = true }
 redis = { version = "0.25.4", features = ["tokio-comp"] }
 reqwest = { workspace = true, optional = true }
+rustls = { version = "0.23", default-features = false, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = "0.10"
