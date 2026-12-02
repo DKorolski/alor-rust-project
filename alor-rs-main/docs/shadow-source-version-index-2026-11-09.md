@@ -3,6 +3,12 @@
 This is an engineering contract index, not an inventory of active VPS units,
 an approval file or evidence that a candidate artifact is deployed.
 
+For the accepted Gateway V1/R2a/component campaign source lines and the separate
+OI producer/reader composition, see the
+[engineering publication index](accepted-shadow-engineering-publication-2026-12-02.md).
+The dated entries below retain their original scope; they are not a current
+production service inventory or permission to replace pinned artifacts.
+
 | Line | Role and status |
 |---|---|
 | Production gateway/runtime | Existing live inputs and action-scoped broker path; unchanged by this repair. |
