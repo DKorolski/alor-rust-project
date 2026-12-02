@@ -11,7 +11,9 @@ use serde_json::Value;
 
 use super::{
     contract::{self, BarEnvelope, Outcome, TerminalStatus},
-    hash, local, Binding, GatewayBar, StreamRow,
+    hash,
+    input_admission::OrdinaryRecovery,
+    local, Binding, GatewayBar, InputAdmissionPolicy, StreamRow,
 };
 use crate::{
     ri_context::{
@@ -42,6 +44,8 @@ pub struct ReaderPlan {
     pub max_queue_age_seconds: i64,
     pub max_ordinary_model_lateness_seconds: i64,
     pub max_terminal_model_lateness_seconds: i64,
+    #[serde(default, skip_serializing_if = "InputAdmissionPolicy::is_default")]
+    pub input_admission_policy: InputAdmissionPolicy,
 }
 impl ReaderPlan {
     pub fn validate(&self) -> Result<()> {
@@ -111,6 +115,8 @@ pub struct AcceptedInput {
     pub collector_durable_at_utc: i64,
     pub forward_complete: bool,
     pub terminal: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ordinary_recovery: Option<OrdinaryRecovery>,
 }
 impl AcceptedInput {
     /// A numerical handoff candidate, NOT model admission or a broker intent.
@@ -122,7 +128,10 @@ impl AcceptedInput {
         } else {
             plan.max_ordinary_model_lateness_seconds
         };
-        if !self.forward_complete
+        let recovered = plan.input_admission_policy == InputAdmissionPolicy::TimelyOrdinaryRecovery
+            && !self.terminal
+            && self.ordinary_recovery.is_some();
+        if !(self.forward_complete || recovered)
             || date < plan.first_prospective_session
             || date.weekday().num_days_from_monday() >= 5
             || plan.excluded_dates.contains(&date)
@@ -684,6 +693,18 @@ impl Adapter {
                             .complete_for(&o.receipt, e.payload.close_time_utc)
                         && (!o.terminal || o.forward_terminal),
                     terminal: o.terminal,
+                    ordinary_recovery: (self.plan.input_admission_policy
+                        == InputAdmissionPolicy::TimelyOrdinaryRecovery
+                        && !o.terminal
+                        && e.payload.origin == DataOrigin::HistoryGap
+                        && o.receipt.provenance == "recovery"
+                        && o.collection_quality == "complete"
+                        && o.recovery
+                            .complete_for(&o.receipt, e.payload.close_time_utc))
+                    .then_some(OrdinaryRecovery {
+                        subscription_epoch: o.receipt.subscription.epoch,
+                        subscription_generation: o.receipt.subscription.generation,
+                    }),
                 })
             })
             .collect()

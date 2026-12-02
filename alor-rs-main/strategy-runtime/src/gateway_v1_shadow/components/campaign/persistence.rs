@@ -407,6 +407,11 @@ impl Driver {
             committed_transactions: self.log.count(),
             sealed_transactions: self.seals.count(),
             order_emission_allowed: false,
+            input_audit: self
+                .state
+                .active
+                .as_ref()
+                .and_then(|d| d.core.input_audit.clone()),
         }
     }
     pub fn summaries(&self) -> BTreeMap<NaiveDate, Summary> {

@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 mod adapter;
 pub mod components;
 mod contract;
+mod input_admission;
 pub mod pair;
 pub mod redis_source;
 
@@ -18,6 +19,7 @@ pub use contract::{
     Binding, CoveragePolicy, GatewayBar, RecoveryScope, RequiredWindow, SessionCalendar,
     TerminalPolicy,
 };
+pub use input_admission::{InputAdmissionPolicy, InputContinuity, SessionInputAudit};
 
 pub(crate) fn hash(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))

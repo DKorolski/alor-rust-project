@@ -17,7 +17,9 @@ use super::{
     MODEL_SHA256,
 };
 use crate::{
-    gateway_v1_shadow::{adapter::component_inputs::ComponentRevision, ReaderPlan},
+    gateway_v1_shadow::{
+        adapter::component_inputs::ComponentRevision, ReaderPlan, SessionInputAudit,
+    },
     ri_context::runner::storage::{self, LogRecord, TransactionLog},
     shadow_calendar::{ArtifactPin, SessionKind},
     shadow_component_context::Arm,
@@ -190,6 +192,8 @@ pub struct Summary {
     pub oi_input_valid: bool,
     pub oi_status: String,
     pub observed_model_bars: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_audit: Option<SessionInputAudit>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AnalyticalFlag {
@@ -236,6 +240,8 @@ pub struct Status {
     pub committed_transactions: u64,
     pub sealed_transactions: u64,
     pub order_emission_allowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_audit: Option<SessionInputAudit>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -363,7 +369,15 @@ impl State {
                 ))
             })
             .transpose()?;
-        hash(&(active, &self.closed, &self.flags, self.clock_floor))
+        let digest = hash(&(active, &self.closed, &self.flags, self.clock_floor))?;
+        match self
+            .active
+            .as_ref()
+            .and_then(|d| d.core.input_audit.as_ref())
+        {
+            Some(audit) => hash(&(digest, audit)),
+            None => Ok(digest),
+        }
     }
     fn flags_at(
         &self,
@@ -521,6 +535,7 @@ impl State {
                         oi_input_valid: day.core.oi_valid,
                         oi_status: day.core.oi_status.clone(),
                         observed_model_bars: day.core.next_slot,
+                        input_audit: day.core.input_audit.clone(),
                     };
                     self.closed.insert(
                         *date,
@@ -570,6 +585,7 @@ impl State {
                     oi_input_valid: false,
                     oi_status: "not_frozen".into(),
                     observed_model_bars: 0,
+                    input_audit: None,
                 };
                 self.closed.insert(
                     *date,

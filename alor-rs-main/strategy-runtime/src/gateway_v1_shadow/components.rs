@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::{
     adapter::pair_inputs::{InputCache, LedgerView, ReadWitness},
-    hash, Adapter, ReaderPlan,
+    hash, Adapter, ReaderPlan, SessionInputAudit,
 };
 use crate::{
     ri_context::{
@@ -124,6 +124,8 @@ pub struct Output {
     pub oi_status: String,
     pub order_emission_allowed: bool,
     pub operational_admission_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_audit: Option<SessionInputAudit>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -181,6 +183,7 @@ struct State {
     oi_valid: bool,
     oi_allows: bool,
     oi_status: String,
+    input_audit: Option<SessionInputAudit>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -195,6 +198,7 @@ impl Default for State {
             oi_valid: false,
             oi_allows: false,
             oi_status: "not_frozen".into(),
+            input_audit: None,
         }
     }
 }
@@ -345,6 +349,7 @@ impl State {
                     serde_json::to_value(&contexts[2])?,
                 ]);
                 self.contexts = Some(contexts);
+                self.input_audit = SessionInputAudit::new(&plan.reader);
             }
             Operation::Observe { read } => {
                 adapter.verify_read(cache, read, at)?;
@@ -406,6 +411,9 @@ impl State {
                                 });
                             }
                         }
+                    }
+                    if let Some(audit) = &mut self.input_audit {
+                        audit.record(input, read, at)?;
                     }
                     self.next_slot += 1;
                 }
@@ -493,6 +501,7 @@ impl State {
             oi_status: self.oi_status.clone(),
             order_emission_allowed: false,
             operational_admission_required: true,
+            input_audit: self.input_audit.clone(),
         })
     }
 }
@@ -519,6 +528,8 @@ pub struct Status {
     pub operational_clean_proven: bool,
     pub order_emission_allowed: bool,
     pub operational_admission_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_audit: Option<SessionInputAudit>,
 }
 impl Session {
     pub fn status(&self) -> Status {
@@ -534,6 +545,7 @@ impl Session {
             operational_clean_proven: false,
             order_emission_allowed: false,
             operational_admission_required: true,
+            input_audit: self.state.input_audit.clone(),
         }
     }
     pub fn create(root: &Path, plan: Plan) -> Result<Self> {

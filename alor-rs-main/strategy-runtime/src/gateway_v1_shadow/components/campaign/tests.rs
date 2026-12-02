@@ -3,6 +3,7 @@ use crate::gateway_v1_shadow::{tests as f, RequiredWindow, Snapshot, StreamRow};
 use crate::shadow_calendar::{Definition, Session as CalendarSession, SCHEMA};
 
 mod qualification;
+mod timely_recovery;
 
 thread_local! {static JUMP:std::cell::RefCell<Option<(PathBuf,i64)>>=const{std::cell::RefCell::new(None)};}
 thread_local! {static CRASH:std::cell::RefCell<Option<PathBuf>>=const{std::cell::RefCell::new(None)};}
@@ -116,7 +117,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let p = plan();
+        Self::with_plan(plan())
+    }
+    fn with_plan(p: Plan) -> Self {
         f::set_clock(f::ts("2026-11-09", "06:50:00"));
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let reader =

@@ -4,6 +4,7 @@ use crate::gateway_v1_shadow::{tests as f, RequiredWindow, Snapshot, StreamRow};
 mod finalization;
 mod long_generation;
 mod owned_gateway;
+mod timely_recovery;
 
 fn plan(symbol: &str) -> PairPlan {
     let mut reader = f::plan(symbol);

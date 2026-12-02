@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use super::{
     adapter::pair_inputs::{InputCache, LedgerView, ReadWitness},
-    hash, is_hash, local, Adapter, ReaderPlan,
+    hash, is_hash, local, Adapter, ReaderPlan, SessionInputAudit,
 };
 use crate::{
     ri_context::{
@@ -202,6 +202,8 @@ pub struct PairOutput {
     pub traces: Option<[Value; 2]>,
     pub records: Vec<ModelRecord>,
     pub order_emission_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_audit: Option<SessionInputAudit>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PublishedOutput {
@@ -216,6 +218,8 @@ pub struct DaySummary {
     pub quality: SessionQuality,
     pub traces: Option<[Value; 2]>,
     pub economic_comparison_eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_audit: Option<SessionInputAudit>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct PairStatus {
@@ -228,6 +232,8 @@ pub struct PairStatus {
     pub completed: bool,
     pub committed_transactions: u64,
     pub order_emission_allowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_audit: Option<SessionInputAudit>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -315,6 +321,7 @@ struct Day {
     quality: SessionQuality,
     selected: BTreeMap<i64, u8>,
     proof_known: bool,
+    input_audit: Option<SessionInputAudit>,
 }
 impl Day {
     fn states(&self) -> Result<Option<[Value; 2]>> {
@@ -426,7 +433,7 @@ impl State {
                 ))
             })
             .transpose()?;
-        hash(&(
+        let digest = hash(&(
             contexts,
             self.source_offset,
             self.ingested,
@@ -435,7 +442,12 @@ impl State {
             &self.summaries,
             self.clock_floor,
             self.initial_bootstrap_late,
-        ))
+        ))?;
+        // Preserve the exact legacy state digest when the opt-in is absent.
+        match self.active.as_ref().and_then(|d| d.input_audit.as_ref()) {
+            Some(audit) => hash(&(digest, audit)),
+            None => Ok(digest),
+        }
     }
     fn projected(&self, cache: &InputCache, first: u64, through: u64) -> Result<Vec<Receipt>> {
         (first..=through)
@@ -598,6 +610,7 @@ impl State {
                     next_slot: 0,
                     selected,
                     proof_known: false,
+                    input_audit: SessionInputAudit::new(&plan.reader),
                     quality: if !ready {
                         SessionQuality::NotAdmitted {
                             reason: if !current_regulars {
@@ -650,6 +663,9 @@ impl State {
                 }
                 let after = d.states()?.unwrap();
                 delta = records(plan, d.date, &before, &after)?;
+                if let Some(audit) = &mut d.input_audit {
+                    audit.record(input, read, at)?;
+                }
                 d.next_slot += 1;
             }
             Operation::TerminalProof { read } => {
@@ -691,6 +707,7 @@ impl State {
                     },
                     traces: None,
                     economic_comparison_eligible: false,
+                    input_audit: None,
                 });
                 self.next_day = plan.next(*day)?;
                 self.initial_bootstrap_late = false;
@@ -740,6 +757,7 @@ impl State {
                     quality,
                     traces: d.traces()?,
                     economic_comparison_eligible: complete,
+                    input_audit: d.input_audit.clone(),
                 });
                 self.next_day = plan.next(d.date)?;
                 self.active = None;
@@ -765,6 +783,10 @@ impl State {
                 .as_ref()
                 .map(|s| s.quality.clone())
                 .or_else(|| self.active.as_ref().map(|d| d.quality.clone())),
+            input_audit: closed
+                .as_ref()
+                .and_then(|s| s.input_audit.clone())
+                .or_else(|| self.active.as_ref().and_then(|d| d.input_audit.clone())),
             traces: if let Some(s) = closed {
                 s.traces
             } else {
@@ -1357,6 +1379,11 @@ impl PairDriver {
             completed: self.state.completed(&self.plan),
             committed_transactions: self.log.count(),
             order_emission_allowed: false,
+            input_audit: self
+                .state
+                .active
+                .as_ref()
+                .and_then(|d| d.input_audit.clone()),
         }
     }
     pub fn summaries(&self) -> &BTreeMap<NaiveDate, DaySummary> {

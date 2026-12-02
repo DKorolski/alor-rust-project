@@ -15,6 +15,7 @@ use crate::{
 };
 
 pub(crate) mod owned_redis;
+pub(crate) mod timely_recovery;
 
 thread_local! {static CLOCK:Cell<i64>=const {Cell::new(0)};}
 pub(super) fn clock() -> i64 {
@@ -78,6 +79,7 @@ pub(super) fn plan(symbol: &str) -> ReaderPlan {
         max_queue_age_seconds: 30,
         max_ordinary_model_lateness_seconds: 360,
         max_terminal_model_lateness_seconds: 120,
+        input_admission_policy: InputAdmissionPolicy::ForwardOnly,
     }
 }
 pub(super) fn row(p: &ReaderPlan, label: i64, origin: &str) -> StreamRow {
