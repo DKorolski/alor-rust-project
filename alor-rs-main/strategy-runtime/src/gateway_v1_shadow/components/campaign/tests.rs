@@ -2,6 +2,7 @@ use super::*;
 use crate::gateway_v1_shadow::{tests as f, RequiredWindow, Snapshot, StreamRow};
 use crate::shadow_calendar::{Definition, Session as CalendarSession, SCHEMA};
 
+mod dependency_continuity;
 mod qualification;
 mod timely_recovery;
 

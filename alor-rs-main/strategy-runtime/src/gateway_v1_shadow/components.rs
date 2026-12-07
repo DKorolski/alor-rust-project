@@ -135,6 +135,8 @@ enum Operation {
         read: ReadWitness,
         barrier: ReceiptBarrier,
         oi: OiDecision,
+        #[serde(default, skip_serializing_if = "DependencyMask::is_legacy")]
+        dependency_mask: DependencyMask,
     },
     Observe {
         read: ReadWitness,
@@ -151,6 +153,70 @@ enum Operation {
     FinalizeAfterSealedProof {
         view: LedgerView,
     },
+}
+
+/// Freeze-local versioning preserves the bytes and replay of pre-patch WALs.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DependencyMask {
+    #[default]
+    ExpectedCalendarV0,
+    CanonicalSourceIdsV1,
+}
+impl DependencyMask {
+    fn is_legacy(&self) -> bool {
+        *self == Self::ExpectedCalendarV0
+    }
+    fn select(
+        self,
+        cal: &Calendar,
+        contexts: &[FrozenComponents; 3],
+        cache: &InputCache,
+    ) -> Result<BTreeMap<i64, u8>> {
+        let mut fields = BTreeMap::new();
+        for component in contexts.iter().flat_map(|f| [&f.mr, &f.bo]) {
+            for (previous, anchor) in [(true, &component.previous), (false, &component.previous2)] {
+                let Some(anchor) = anchor else { continue };
+                match self {
+                    Self::ExpectedCalendarV0 => {
+                        if previous {
+                            for label in cal.expected_labels_utc(anchor.anchor.session_date) {
+                                *fields.entry(label).or_default() |= 0b00110;
+                            }
+                        }
+                    }
+                    Self::CanonicalSourceIdsV1 => {
+                        ensure!(
+                            !anchor.source_ids.is_empty()
+                                && anchor.source_ids.len() == anchor.anchor.source_sequences.len(),
+                            "V1 component frozen canonical identities missing"
+                        );
+                        for (id, &sequence) in anchor
+                            .source_ids
+                            .iter()
+                            .zip(&anchor.anchor.source_sequences)
+                        {
+                            let input = cache.input(sequence)?;
+                            ensure!(
+                                &input.source_id == id,
+                                "V1 component frozen canonical identity differs"
+                            );
+                            if previous {
+                                *fields.entry(input.bar.close_time_utc).or_default() |= 0b00110;
+                            }
+                        }
+                        let last = cache.input(*anchor.anchor.source_sequences.last().unwrap())?;
+                        ensure!(
+                            last.bar.close_time_utc == anchor.anchor.last_bar_utc,
+                            "V1 component frozen closing identity differs"
+                        );
+                    }
+                }
+                *fields.entry(anchor.anchor.last_bar_utc).or_default() |= 0b01000;
+            }
+        }
+        Ok(fields)
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -252,7 +318,12 @@ impl State {
         let mut frozen = None;
         let mut records = vec![];
         match op {
-            Operation::Freeze { read, barrier, oi } => {
+            Operation::Freeze {
+                read,
+                barrier,
+                oi,
+                dependency_mask,
+            } => {
                 adapter.verify_read(cache, read, at)?;
                 adapter.verify_pair_cutoff(barrier)?;
                 ensure!(
@@ -310,23 +381,7 @@ impl State {
                     )
                 };
                 let contexts = [build(ARMS[0])?, build(ARMS[1])?, build(ARMS[2])?];
-                for c in contexts.iter().flat_map(|f| [&f.mr, &f.bo]) {
-                    if let Some(p) = &c.previous {
-                        for label in cal.expected_labels_utc(p.anchor.session_date) {
-                            *self.selected_fields.entry(label).or_default() |= 0b00110;
-                        }
-                        *self
-                            .selected_fields
-                            .entry(p.anchor.last_bar_utc)
-                            .or_default() |= 0b01000;
-                    }
-                    if let Some(p2) = &c.previous2 {
-                        *self
-                            .selected_fields
-                            .entry(p2.anchor.last_bar_utc)
-                            .or_default() |= 0b01000;
-                    }
-                }
+                self.selected_fields = dependency_mask.select(cal, &contexts, cache)?;
                 self.quality = Quality::Active;
                 self.check_revisions(adapter, &read.ledger, cutoff)?;
                 if !contexts.iter().all(|c| c.dependency_ready) {
@@ -657,7 +712,16 @@ impl Session {
             .pair_read(&cache, now)?
             .context("V1 component source not ready")?;
         let oi = OiDecision::capture(&self.plan, &self.calendar, oi_root);
-        self.commit(source, &cache, Operation::Freeze { read, barrier, oi })
+        self.commit(
+            source,
+            &cache,
+            Operation::Freeze {
+                read,
+                barrier,
+                oi,
+                dependency_mask: DependencyMask::CanonicalSourceIdsV1,
+            },
+        )
     }
     /// Transport PAUSE is recoverable; a missed numerical deadline marks only
     /// this session incomplete. It never grants stale bars forward provenance.

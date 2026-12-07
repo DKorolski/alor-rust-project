@@ -3,6 +3,8 @@ use crate::gateway_v1_shadow::local;
 use crate::gateway_v1_shadow::{tests as f, RequiredWindow, Snapshot, StreamRow};
 use crate::shadow_calendar::{Definition, SCHEMA};
 
+mod dependencies;
+
 #[cfg(feature = "shadow-oi-http")]
 pub(super) mod oi_tests;
 

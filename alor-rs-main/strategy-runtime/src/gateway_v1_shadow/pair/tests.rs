@@ -1,6 +1,7 @@
 use super::*;
 use crate::gateway_v1_shadow::{tests as f, RequiredWindow, Snapshot, StreamRow};
 
+mod dependency_replay;
 mod finalization;
 mod long_generation;
 mod owned_gateway;

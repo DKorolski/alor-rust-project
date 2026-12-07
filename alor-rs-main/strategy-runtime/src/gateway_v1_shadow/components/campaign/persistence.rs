@@ -13,6 +13,19 @@ pub struct Driver {
 }
 impl Driver {
     #[cfg(test)]
+    pub(super) fn qualification_commit(
+        &mut self,
+        adapter: &Adapter,
+        cache: &InputCache,
+        operation: Operation,
+    ) -> Result<bool> {
+        self.commit(adapter, cache, operation)
+    }
+    #[cfg(test)]
+    pub(super) fn qualification_transaction(&self, index: u64) -> Result<Transaction> {
+        self.log.read(index)
+    }
+    #[cfg(test)]
     pub(crate) fn qualification_contexts(
         &self,
     ) -> Option<[crate::shadow_component_context::FrozenComponents; 3]> {
@@ -297,7 +310,12 @@ impl Driver {
                     &cache,
                     Operation::Core {
                         date,
-                        op: CoreOp::Freeze { read, barrier, oi },
+                        op: CoreOp::Freeze {
+                            read,
+                            barrier,
+                            oi,
+                            dependency_mask: super::super::DependencyMask::CanonicalSourceIdsV1,
+                        },
                     },
                 )? {
                     break;
