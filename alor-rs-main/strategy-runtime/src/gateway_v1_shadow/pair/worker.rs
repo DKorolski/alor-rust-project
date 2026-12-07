@@ -7,6 +7,9 @@ pub struct PairWorker {
     model: PairDriver,
 }
 impl PairWorker {
+    pub fn enable_independent_admission(&mut self) -> Result<()> {
+        self.model.enable_independent_admission()
+    }
     pub fn create(root: &Path, plan: PairPlan, admission: ModelAdmission) -> Result<Self> {
         Self::create_with_clock(root, plan, admission, || Utc::now().timestamp())
     }

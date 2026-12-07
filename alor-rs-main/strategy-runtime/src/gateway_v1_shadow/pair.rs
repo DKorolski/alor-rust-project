@@ -31,6 +31,9 @@ const DAY_BARS: usize = 101;
 
 mod worker;
 pub use worker::PairWorker;
+mod independent;
+use independent::IndependentDay;
+pub use independent::{BranchCounters, BranchOutput, BranchRevisionFlag, BranchStatus};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,6 +207,10 @@ pub struct PairOutput {
     pub order_emission_allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_audit: Option<SessionInputAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches: Option<[BranchOutput; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branch_revision_flags: Vec<BranchRevisionFlag>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PublishedOutput {
@@ -220,6 +227,8 @@ pub struct DaySummary {
     pub economic_comparison_eligible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_audit: Option<SessionInputAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches: Option<[BranchOutput; 2]>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct PairStatus {
@@ -234,6 +243,12 @@ pub struct PairStatus {
     pub order_emission_allowed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_audit: Option<SessionInputAudit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branches: Option<[BranchStatus; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_counters: Option<[BranchCounters; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_revision_flags: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -260,6 +275,18 @@ enum Operation {
         barrier: ReceiptBarrier,
         read: ReadWitness,
     },
+    FreezeIndependentBranchesV1 {
+        day: NaiveDate,
+        barrier: ReceiptBarrier,
+        read: ReadWitness,
+    },
+    BranchContextRevisionsV1 {
+        view: LedgerView,
+    },
+    BranchRevisionAuditV1 {
+        view: LedgerView,
+        flags: Vec<BranchRevisionFlag>,
+    },
     Observe {
         sequence: u64,
         read: ReadWitness,
@@ -272,6 +299,10 @@ enum Operation {
         label: Option<i64>,
     },
     Skip {
+        day: NaiveDate,
+        reason: String,
+    },
+    SkipIndependentBranchesV1 {
         day: NaiveDate,
         reason: String,
     },
@@ -322,9 +353,13 @@ struct Day {
     selected: BTreeMap<i64, u8>,
     proof_known: bool,
     input_audit: Option<SessionInputAudit>,
+    independent: Option<IndependentDay>,
 }
 impl Day {
     fn states(&self) -> Result<Option<[Value; 2]>> {
+        if let Some(day) = &self.independent {
+            return day.states();
+        }
         self.sessions
             .as_ref()
             .map(|s| Ok([s[0].state()?, s[1].state()?]))
@@ -336,6 +371,11 @@ impl Day {
             .transpose()
     }
     fn incomplete(&mut self, reason: &str, label: Option<i64>) {
+        if let Some(day) = &mut self.independent {
+            day.incomplete_all(reason, label);
+            self.quality = day.running_quality();
+            return;
+        }
         if self.quality == SessionQuality::Active {
             self.quality = SessionQuality::Incomplete {
                 reason: reason.into(),
@@ -394,6 +434,8 @@ struct State {
     summaries: BTreeMap<NaiveDate, DaySummary>,
     clock_floor: i64,
     initial_bootstrap_late: bool,
+    independent_contexts: BTreeMap<NaiveDate, [BTreeMap<i64, u8>; 2]>,
+    independent_flags: BTreeMap<String, BranchRevisionFlag>,
 }
 impl State {
     fn new(plan: &PairPlan) -> Self {
@@ -406,6 +448,8 @@ impl State {
             summaries: BTreeMap::new(),
             clock_floor: 0,
             initial_bootstrap_late: false,
+            independent_contexts: BTreeMap::new(),
+            independent_flags: BTreeMap::new(),
         }
     }
     fn digest(&self) -> Result<String> {
@@ -444,9 +488,24 @@ impl State {
             self.initial_bootstrap_late,
         ))?;
         // Preserve the exact legacy state digest when the opt-in is absent.
-        match self.active.as_ref().and_then(|d| d.input_audit.as_ref()) {
+        let digest = match self.active.as_ref().and_then(|d| d.input_audit.as_ref()) {
             Some(audit) => hash(&(digest, audit)),
             None => Ok(digest),
+        }?;
+        let independent = self.active.as_ref().and_then(|d| d.independent.as_ref());
+        if independent.is_some()
+            || !self.independent_contexts.is_empty()
+            || !self.independent_flags.is_empty()
+        {
+            hash(&(
+                "independent_branches_v1",
+                digest,
+                independent.map(IndependentDay::witness).transpose()?,
+                &self.independent_contexts,
+                &self.independent_flags,
+            ))
+        } else {
+            Ok(digest)
         }
     }
     fn projected(&self, cache: &InputCache, first: u64, through: u64) -> Result<Vec<Receipt>> {
@@ -485,6 +544,7 @@ impl State {
         ensure!(at >= self.clock_floor, "V1 pair model clock regression");
         let mut delta = vec![];
         let mut closed = None;
+        let mut flags = vec![];
         match op {
             Operation::Bootstrap {
                 day,
@@ -611,6 +671,7 @@ impl State {
                     selected,
                     proof_known: false,
                     input_audit: SessionInputAudit::new(&plan.reader),
+                    independent: None,
                     quality: if !ready {
                         SessionQuality::NotAdmitted {
                             reason: if !current_regulars {
@@ -628,6 +689,45 @@ impl State {
                         SessionQuality::Active
                     },
                 });
+            }
+            Operation::FreezeIndependentBranchesV1 { day, barrier, read } => {
+                self.freeze_independent(plan, adapter, cache, *day, barrier, read, at)?;
+            }
+            Operation::BranchContextRevisionsV1 { view } => {
+                adapter.verify_view(cache, view, at)?;
+                let day = self
+                    .active
+                    .as_mut()
+                    .context("V1 independent revisions without day")?;
+                let branches = day
+                    .independent
+                    .as_mut()
+                    .context("V1 independent revisions on paired day")?;
+                ensure!(
+                    branches.invalidate_context(
+                        adapter,
+                        view.source_transaction,
+                        plan.cutoff(day.date)
+                    )?,
+                    "V1 independent revision operation without active conflict"
+                );
+                day.quality = branches.running_quality();
+            }
+            Operation::BranchRevisionAuditV1 {
+                view,
+                flags: observed,
+            } => {
+                adapter.verify_view(cache, view, at)?;
+                ensure!(
+                    !observed.is_empty()
+                        && *observed == self.revision_flags(plan, adapter, view)?
+                        && self.independent_flags.len() + observed.len() <= 4096,
+                    "V1 independent revision audit differs or exceeds budget"
+                );
+                for flag in observed {
+                    self.independent_flags.insert(flag.id.clone(), flag.clone());
+                }
+                flags = observed.clone();
             }
             Operation::Observe { sequence, read } => {
                 adapter.verify_read(cache, read, at)?;
@@ -657,12 +757,16 @@ impl State {
                 let bar = input
                     .numerical_candidate(&plan.reader)
                     .context("V1 pair input not prospective")?;
-                let before = d.states()?.context("V1 pair models absent")?;
-                for session in d.sessions.as_mut().unwrap() {
-                    session.observe(bar.clone(), at)?;
+                if let Some(branches) = &mut d.independent {
+                    delta = branches.observe(plan, d.date, input, read, bar, at, d.next_slot)?;
+                } else {
+                    let before = d.states()?.context("V1 pair models absent")?;
+                    for session in d.sessions.as_mut().unwrap() {
+                        session.observe(bar.clone(), at)?;
+                    }
+                    let after = d.states()?.unwrap();
+                    delta = records(plan, d.date, &before, &after)?;
                 }
-                let after = d.states()?.unwrap();
-                delta = records(plan, d.date, &before, &after)?;
                 if let Some(audit) = &mut d.input_audit {
                     audit.record(input, read, at)?;
                 }
@@ -684,6 +788,9 @@ impl State {
                     "V1 pair terminal proof unavailable/late"
                 );
                 d.proof_known = true;
+                if let Some(branches) = &mut d.independent {
+                    branches.note_terminal_proof();
+                }
             }
             Operation::Incomplete { reason, label } => {
                 ensure!(reason.len() <= 128, "V1 pair reason budget");
@@ -692,7 +799,8 @@ impl State {
                     .context("V1 pair no active day")?
                     .incomplete(reason, *label);
             }
-            Operation::Skip { day, reason } => {
+            Operation::Skip { day, reason }
+            | Operation::SkipIndependentBranchesV1 { day, reason } => {
                 ensure!(
                     self.active.is_none()
                         && *day == self.next_day
@@ -708,6 +816,8 @@ impl State {
                     traces: None,
                     economic_comparison_eligible: false,
                     input_audit: None,
+                    branches: matches!(op, Operation::SkipIndependentBranchesV1 { .. })
+                        .then(|| independent::skipped_outputs(reason)),
                 });
                 self.next_day = plan.next(*day)?;
                 self.initial_bootstrap_late = false;
@@ -729,7 +839,7 @@ impl State {
                 let context_conflict = !adapter
                     .revisions_at(&d.selected, view.source_transaction, plan.cutoff(d.date))?
                     .is_empty();
-                let complete = !context_conflict
+                let mut complete = !context_conflict
                     && d.quality == SessionQuality::Active
                     && d.next_slot == DAY_BARS
                     && d.proof_known
@@ -737,7 +847,7 @@ impl State {
                     && d.sessions
                         .as_ref()
                         .is_some_and(|s| s.iter().all(|s| s.complete().is_ok()));
-                let quality = if d.quality == SessionQuality::Active && context_conflict {
+                let mut quality = if d.quality == SessionQuality::Active && context_conflict {
                     SessionQuality::Incomplete {
                         reason: "late_selected_context_revision".into(),
                         label: None,
@@ -752,12 +862,28 @@ impl State {
                 } else {
                     d.quality.clone()
                 };
+                let branch_outputs = if let Some(branches) = &d.independent {
+                    let outcomes =
+                        branches.finalize(adapter, view.source_transaction, plan.cutoff(d.date))?;
+                    complete = outcomes.iter().all(|b| b.quality == SessionQuality::Clean);
+                    quality = independent::common_quality(&outcomes);
+                    self.independent_contexts
+                        .insert(d.date, branches.selected());
+                    Some(outcomes)
+                } else {
+                    None
+                };
                 closed = Some(DaySummary {
                     date: d.date,
                     quality,
-                    traces: d.traces()?,
+                    traces: if branch_outputs.is_some() {
+                        None
+                    } else {
+                        d.traces()?
+                    },
                     economic_comparison_eligible: complete,
                     input_audit: d.input_audit.clone(),
+                    branches: branch_outputs,
                 });
                 self.next_day = plan.next(d.date)?;
                 self.active = None;
@@ -787,13 +913,25 @@ impl State {
                 .as_ref()
                 .and_then(|s| s.input_audit.clone())
                 .or_else(|| self.active.as_ref().and_then(|d| d.input_audit.clone())),
-            traces: if let Some(s) = closed {
-                s.traces
+            traces: if let Some(s) = &closed {
+                s.traces.clone()
             } else {
-                self.active.as_ref().map(Day::traces).transpose()?.flatten()
+                self.active
+                    .as_ref()
+                    .filter(|d| d.independent.is_none())
+                    .map(Day::traces)
+                    .transpose()?
+                    .flatten()
             },
             records: delta,
             order_emission_allowed: false,
+            branches: closed.as_ref().and_then(|s| s.branches.clone()).or(self
+                .active
+                .as_ref()
+                .and_then(|d| d.independent.as_ref())
+                .map(IndependentDay::outputs)
+                .transpose()?),
+            branch_revision_flags: flags,
         })
     }
     fn note_seal(
@@ -860,8 +998,57 @@ pub struct PairDriver {
     seals: TransactionLog<Seal>,
     state: State,
     clock: fn() -> i64,
+    independent_future: bool,
+    independent_audit_scan: Option<(usize, usize, Option<NaiveDate>)>,
 }
 impl PairDriver {
+    /// Only future USD H4/W4 Freeze/Skip operations select the new semantics.
+    pub fn enable_independent_admission(&mut self) -> Result<()> {
+        ensure!(
+            matches!(&self.plan.model, Config::Usdrubf { settings }
+            if settings.mr_horizon == 4 && settings.bo_wait == 4),
+            "Independent admission is limited to the approved USD H4/W4 pair"
+        );
+        self.independent_future = true;
+        Ok(())
+    }
+    fn skip_operation(&self, day: NaiveDate, reason: &str) -> Operation {
+        if self.independent_future {
+            Operation::SkipIndependentBranchesV1 {
+                day,
+                reason: reason.into(),
+            }
+        } else {
+            Operation::Skip {
+                day,
+                reason: reason.into(),
+            }
+        }
+    }
+    fn audit_independent(&mut self, adapter: &Adapter, cache: &InputCache) -> Result<()> {
+        let view = adapter.ledger_view(cache)?;
+        let key = (
+            adapter.component_audit_count_at(view.source_transaction),
+            self.state.summaries.len(),
+            self.state
+                .active
+                .as_ref()
+                .filter(|d| d.independent.is_some())
+                .map(|d| d.date),
+        );
+        if self.independent_audit_scan != Some(key) {
+            let flags = self.state.revision_flags(&self.plan, adapter, &view)?;
+            if !flags.is_empty() {
+                self.commit(
+                    adapter,
+                    cache,
+                    Operation::BranchRevisionAuditV1 { view, flags },
+                )?;
+            }
+            self.independent_audit_scan = Some(key);
+        }
+        Ok(())
+    }
     pub fn create(root: &Path, plan: PairPlan, admission: ModelAdmission) -> Result<Self> {
         Self::create_with_clock(root, plan, admission, || Utc::now().timestamp())
     }
@@ -898,6 +1085,8 @@ impl PairDriver {
             log,
             seals,
             clock,
+            independent_future: false,
+            independent_audit_scan: None,
         })
     }
     pub fn open(
@@ -951,6 +1140,8 @@ impl PairDriver {
             log,
             seals,
             clock,
+            independent_future: false,
+            independent_audit_scan: None,
         };
         for tx in transactions {
             let (next, actual) = result.prepare_at(
@@ -1053,6 +1244,7 @@ impl PairDriver {
         let read = match &operation {
             Operation::Bootstrap { read, .. }
             | Operation::Freeze { read, .. }
+            | Operation::FreezeIndependentBranchesV1 { read, .. }
             | Operation::Observe { read, .. }
             | Operation::TerminalProof { read } => Some(read),
             _ => None,
@@ -1150,6 +1342,7 @@ impl PairDriver {
         let cache = adapter.pair_cache()?;
         let now = (self.clock)();
         ensure!(now >= self.state.clock_floor, "V1 pair clock regression");
+        self.audit_independent(adapter, &cache)?;
         if self.state.completed(&self.plan) {
             return Ok(());
         }
@@ -1158,10 +1351,10 @@ impl PairDriver {
                 self.commit(
                     adapter,
                     &cache,
-                    Operation::Skip {
-                        day: self.state.next_day,
-                        reason: "initial_context_not_prepared_before_cutoff".into(),
-                    },
+                    self.skip_operation(
+                        self.state.next_day,
+                        "initial_context_not_prepared_before_cutoff",
+                    ),
                 )?;
                 if self.state.completed(&self.plan) {
                     return Ok(());
@@ -1218,10 +1411,10 @@ impl PairDriver {
                 self.commit(
                     adapter,
                     &cache,
-                    Operation::Skip {
-                        day: self.state.next_day,
-                        reason: "missed_session_or_late_initial_bootstrap".into(),
-                    },
+                    self.skip_operation(
+                        self.state.next_day,
+                        "missed_session_or_late_initial_bootstrap",
+                    ),
                 )?;
                 if self.state.completed(&self.plan) {
                     return Ok(());
@@ -1237,15 +1430,20 @@ impl PairDriver {
                 }
                 let barrier = adapter.pair_cutoff(cutoff, now)?;
                 self.ingest_to(adapter, &cache, barrier.last_sequence)?;
-                self.commit(
-                    adapter,
-                    &cache,
+                let freeze = if self.independent_future {
+                    Operation::FreezeIndependentBranchesV1 {
+                        day: self.state.next_day,
+                        barrier,
+                        read,
+                    }
+                } else {
                     Operation::Freeze {
                         day: self.state.next_day,
                         barrier,
                         read,
-                    },
-                )?;
+                    }
+                };
+                self.commit(adapter, &cache, freeze)?;
                 if self.state.active.is_none() {
                     return Ok(());
                 }
@@ -1258,7 +1456,20 @@ impl PairDriver {
             }
             let cutoff = self.plan.cutoff(d.date);
             if let Some(read) = adapter.pair_read(&cache, (self.clock)())? {
-                if !adapter
+                if let Some(branches) = &d.independent {
+                    if branches.has_context_conflict(
+                        adapter,
+                        read.ledger.source_transaction,
+                        cutoff,
+                    )? {
+                        self.commit(
+                            adapter,
+                            &cache,
+                            Operation::BranchContextRevisionsV1 { view: read.ledger },
+                        )?;
+                        continue;
+                    }
+                } else if !adapter
                     .revisions_at(&d.selected, read.ledger.source_transaction, cutoff)?
                     .is_empty()
                 {
@@ -1369,6 +1580,10 @@ impl PairDriver {
         Ok(())
     }
     pub fn status(&self) -> PairStatus {
+        let branch_counters = self.state.branch_counters();
+        let branch_revision_flags = branch_counters
+            .as_ref()
+            .map(|_| self.state.independent_flags.len());
         PairStatus {
             next_session: self.state.next_day,
             active_session: self.state.active.as_ref().map(|d| d.date),
@@ -1384,6 +1599,14 @@ impl PairDriver {
                 .active
                 .as_ref()
                 .and_then(|d| d.input_audit.clone()),
+            branches: self
+                .state
+                .active
+                .as_ref()
+                .and_then(|d| d.independent.as_ref())
+                .map(IndependentDay::statuses),
+            branch_counters,
+            branch_revision_flags,
         }
     }
     pub fn summaries(&self) -> &BTreeMap<NaiveDate, DaySummary> {

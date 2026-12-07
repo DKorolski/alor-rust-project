@@ -48,6 +48,8 @@ async fn run() -> Result<()> {
         "broker credentials forbidden in V1 pair environment"
     );
     let plan: PairPlan = read_json(&args[2])?;
+    let independent_usd = matches!(&plan.model, strategy_runtime::shadow_reaction::Config::Usdrubf { settings }
+        if settings.mr_horizon == 4 && settings.bo_wait == 4);
     let admission: ModelAdmission = read_json(&args[3])?;
     // Parse the connection before creating files. Credentials are never printed.
     let client = redis::Client::open(
@@ -59,6 +61,9 @@ async fn run() -> Result<()> {
     } else {
         PairWorker::open(Path::new(&args[4]), plan, admission)?
     };
+    if independent_usd {
+        worker.enable_independent_admission()?;
+    }
     let mut connection = None;
     let mut last_status = None;
     let mut last_print = Instant::now();

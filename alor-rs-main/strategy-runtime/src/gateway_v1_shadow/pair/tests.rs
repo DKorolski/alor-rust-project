@@ -3,6 +3,7 @@ use crate::gateway_v1_shadow::{tests as f, RequiredWindow, Snapshot, StreamRow};
 
 mod dependency_replay;
 mod finalization;
+mod independent_admission;
 mod long_generation;
 mod owned_gateway;
 mod timely_recovery;
@@ -85,6 +86,14 @@ impl Fixture {
         )
     }
     fn with_history_at(plan: PairPlan, weekends: &[NaiveDate], parent: &Path) -> Self {
+        Self::with_edited_history_at(plan, weekends, parent, |_| {})
+    }
+    fn with_edited_history_at(
+        plan: PairPlan,
+        weekends: &[NaiveDate],
+        parent: &Path,
+        edit: impl FnOnce(&mut Vec<StreamRow>),
+    ) -> Self {
         f::set_clock(plan.cutoff(plan.first_session) - 2400);
         let root = tempfile::tempdir_in(parent).unwrap();
         let mut reader =
@@ -123,6 +132,7 @@ impl Fixture {
             }
             day = day.succ_opt().unwrap();
         }
+        edit(&mut rows);
         reader
             .accept(f::snapshot(&plan.reader, rows.clone()))
             .unwrap();
@@ -218,12 +228,13 @@ impl Fixture {
             facts,
             audits,
         } = self;
+        let independent = driver.independent_future;
         drop(driver);
         drop(reader);
         let reader =
             Adapter::open_with_clock(&root.path().join("input"), plan.reader.clone(), f::clock)
                 .unwrap();
-        let driver = PairDriver::open_with_clock(
+        let mut driver = PairDriver::open_with_clock(
             &root.path().join("model"),
             plan.clone(),
             admission(&plan),
@@ -231,6 +242,9 @@ impl Fixture {
             f::clock,
         )
         .unwrap();
+        if independent {
+            driver.enable_independent_admission().unwrap();
+        }
         Self {
             root,
             plan,
