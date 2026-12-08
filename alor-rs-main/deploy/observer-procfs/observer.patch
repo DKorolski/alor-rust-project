@@ -1,0 +1,67 @@
+--- a/observer.py
++++ b/observer.py
+@@ -13 +13,2 @@
+-from guardrails import digest, inventory, raw, read, run, sha, verify_file, write, writer_held, writer_pids
++from guardrails import digest, inventory, raw, read, run, sha, verify_file, write
++from shadow_observer_writer import prove_writer
+@@ -21,2 +22,2 @@
+-def alert(root, key, value):
+-    path = root / "evidence" / ("ALERT-" + key + ".json")
++def alert(root, key, value, evidence_root=None):
++    path = (evidence_root or root / "evidence") / ("ALERT-" + key + ".json")
+@@ -31 +32 @@
+-def capture(model):
++def capture(model, active_session=None):
+@@ -62,2 +63 @@
+-    if not writer_held(state) or writer_pids(state, pins["uid"]) != [process]:
+-        raise RuntimeError("Current single writer not proven")
++    writer = prove_writer(state / "WRITER.lock", process, pins["uid"])
+@@ -79 +79 @@
+-                or counters["active_session"] is not None or counters["next_session"] != "2026-12-08"):
++                or counters["active_session"] != active_session or counters["next_session"] != "2026-12-08"):
+@@ -91 +91 @@
+-                or counters["active_session"] is not None or counters["next_session"] != "2026-12-08"):
++                or counters["active_session"] != active_session or counters["next_session"] != "2026-12-08"):
+@@ -94,0 +95,5 @@
++    if active_session is not None and counters.get("quality") != {"quality": "active"}:
++        raise RuntimeError("Current model session is not Active")
++    final_target = unit(model["unit"])
++    if int(final_target["MainPID"]) != process or final_target["ActiveState"] != "active":
++        raise RuntimeError("Service process changed during observer capture")
+@@ -95,0 +101 @@
++        writer_proof=writer, observation_phase="active_session" if active_session else "pre_freeze",
+@@ -102 +108,2 @@
+-def collect(root, label):
++def collect(root, label, evidence_root=None, active_session=None):
++    destination = evidence_root or root / "evidence"
+@@ -109 +116 @@
+-            values[key] = capture(model)
++            values[key] = capture(model, active_session)
+@@ -114 +121 @@
+-            alert(root, label + "-" + key, values[key])
++            alert(root, label + "-" + key, values[key], destination)
+@@ -122 +129 @@
+-        alert(root, label + "-protected", delta)
++        alert(root, label + "-protected", delta, destination)
+@@ -127 +134 @@
+-    write(root / "evidence" / (label + ".json"), raw(report), 0o600)
++    write(destination / (label + ".json"), raw(report), 0o600)
+@@ -136 +143 @@
+-    write(root / "evidence" / (label + "_RU.md"), "\n".join(rows).encode(), 0o600)
++    write(destination / (label + "_RU.md"), "\n".join(rows).encode(), 0o600)
+@@ -155 +162 @@
+-    assert len(sys.argv) == 3
++    assert len(sys.argv) in (3, 4)
+@@ -157,2 +164,10 @@
+-    assert mode in ["watch", "morning"]
+-    ok = watch(root) if mode == "watch" else collect(root, "morning-0620")
++    assert mode in ["watch", "morning", "corrected"]
++    if mode == "corrected":
++        assert len(sys.argv) == 4
++        destination = Path(sys.argv[3]).resolve(strict=True)
++        assert destination != (root / "evidence").resolve()
++        label = "corrected-postflight-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
++        ok = collect(root, label, destination, active_session="2026-12-08")
++    else:
++        assert len(sys.argv) == 3
++        ok = watch(root) if mode == "watch" else collect(root, "morning-0620")
