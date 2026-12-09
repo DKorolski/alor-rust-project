@@ -125,7 +125,12 @@ fn timely_recovery_pair_complete_forward_and_recovered_days_have_identical_numer
         } else {
             assert!(summary.input_audit.is_none());
         }
-        results.push(summary.traces.unwrap());
+        results.push(summary.traces.unwrap_or_else(|| {
+            summary
+                .branches
+                .unwrap()
+                .map(|branch| branch.trace.unwrap())
+        }));
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(results[0], results[2]);
