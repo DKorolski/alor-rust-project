@@ -4,6 +4,7 @@ use crate::shadow_calendar::{Definition, Session as CalendarSession, SCHEMA};
 
 mod dependency_continuity;
 mod qualification;
+mod revision_admission;
 mod timely_recovery;
 
 thread_local! {static JUMP:std::cell::RefCell<Option<(PathBuf,i64)>>=const{std::cell::RefCell::new(None)};}

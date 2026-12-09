@@ -7,6 +7,9 @@ pub struct Worker {
     model: Driver,
 }
 impl Worker {
+    pub fn enable_as_observed_revision_audit(&mut self) {
+        self.model.enable_as_observed_revision_audit();
+    }
     #[cfg(test)]
     pub(crate) fn qualification_contexts(
         &self,

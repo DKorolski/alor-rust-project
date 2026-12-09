@@ -12,13 +12,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    hash, Adapter, Calendar, InputCache, LedgerView, OiDecision, Operation as CoreOp,
-    Output as CoreOutput, Plan as SessionPlan, Quality, ReadWitness, State as CoreState, ARMS,
-    MODEL_SHA256,
+    hash, Adapter, Calendar, DependencyMask, InputCache, LedgerView, OiDecision,
+    Operation as CoreOp, Output as CoreOutput, Plan as SessionPlan, Quality, ReadWitness,
+    State as CoreState, ARMS, MODEL_SHA256,
 };
 use crate::{
     gateway_v1_shadow::{
-        adapter::component_inputs::ComponentRevision, ReaderPlan, SessionInputAudit,
+        adapter::component_inputs::ComponentRevision, ReaderPlan, RevisionAnalytics, RevisionAudit,
+        SessionInputAudit,
     },
     ri_context::runner::storage::{self, LogRecord, TransactionLog},
     shadow_calendar::{ArtifactPin, SessionKind},
@@ -194,6 +195,10 @@ pub struct Summary {
     pub observed_model_bars: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_audit: Option<SessionInputAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_audit: Option<RevisionAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm_revision_audit: Option<[RevisionAudit; 3]>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AnalyticalFlag {
@@ -206,6 +211,10 @@ pub struct AnalyticalFlag {
     pub original_received_at_utc: i64,
     pub canonical_rewrite: bool,
     pub economic_rewrite: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_arms: Vec<Arm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_fields: Option<u8>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Output {
@@ -242,6 +251,10 @@ pub struct Status {
     pub order_emission_allowed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_audit: Option<SessionInputAudit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_audit: Option<RevisionAudit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_analytics: Option<RevisionAnalytics>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -312,6 +325,8 @@ struct Closed {
     summary: Summary,
     cutoff: i64,
     selected: BTreeMap<i64, u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_by_arm: Option<[BTreeMap<i64, u8>; 3]>,
 }
 #[derive(Clone, Default)]
 struct State {
@@ -327,7 +342,82 @@ struct Execution<'a> {
     adapter: &'a Adapter,
     cache: &'a InputCache,
 }
+fn arm_masks(
+    core: &CoreState,
+    cal: &Calendar,
+    cache: &InputCache,
+) -> Result<[BTreeMap<i64, u8>; 3]> {
+    let contexts = core
+        .contexts
+        .as_ref()
+        .context("as-observed contexts absent")?;
+    Ok([
+        DependencyMask::CanonicalSourceIdsV1.select(
+            cal,
+            std::slice::from_ref(&contexts[0]),
+            cache,
+        )?,
+        DependencyMask::CanonicalSourceIdsV1.select(
+            cal,
+            std::slice::from_ref(&contexts[1]),
+            cache,
+        )?,
+        DependencyMask::CanonicalSourceIdsV1.select(
+            cal,
+            std::slice::from_ref(&contexts[2]),
+            cache,
+        )?,
+    ])
+}
 impl State {
+    fn uses_as_observed(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|d| d.core.revision_audit.is_some())
+            || self
+                .closed
+                .values()
+                .any(|d| d.summary.revision_audit.is_some())
+    }
+    fn revision_analytics(&self) -> Option<RevisionAnalytics> {
+        if !self.uses_as_observed() {
+            return None;
+        }
+        let mut result = RevisionAnalytics::new();
+        result.oi_common = Some(Default::default());
+        for (date, closed) in &self.closed {
+            let Some(audits) = &closed.summary.arm_revision_audit else {
+                result.historical_strict_or_unfrozen_sessions += 1;
+                continue;
+            };
+            let mut revised = false;
+            for (i, audit) in audits.iter().enumerate() {
+                let affected = audit.selected_context_revision_count > 0
+                    || self
+                        .flags
+                        .values()
+                        .any(|f| f.date == *date && f.affected_arms.contains(&ARMS[i]));
+                revised |= affected;
+                let arm = result
+                    .arms
+                    .entry(["IMO_AA", "IMO_AB", "IMO_AB_OI"][i].into())
+                    .or_default();
+                arm.record(*date, audit.operational_clean, affected);
+                if let Some(economics) = closed.summary.economics.get(i) {
+                    arm.record_net_x1_rub(audit.operational_clean, affected, economics.net_x1_rub);
+                }
+            }
+            result
+                .price_common
+                .record(*date, closed.summary.price_common_clean, revised);
+            result.oi_common.as_mut().unwrap().record(
+                *date,
+                closed.summary.oi_common_clean,
+                revised,
+            );
+        }
+        Some(result)
+    }
     fn clean(&self) -> usize {
         self.closed
             .values()
@@ -370,12 +460,20 @@ impl State {
             })
             .transpose()?;
         let digest = hash(&(active, &self.closed, &self.flags, self.clock_floor))?;
-        match self
+        let digest = match self
             .active
             .as_ref()
             .and_then(|d| d.core.input_audit.as_ref())
         {
             Some(audit) => hash(&(digest, audit)),
+            None => Ok(digest),
+        }?;
+        match self
+            .active
+            .as_ref()
+            .and_then(|d| d.core.revision_audit.as_ref())
+        {
+            Some(audit) => hash(&("as_observed_with_revision_audit", digest, audit)),
             None => Ok(digest),
         }
     }
@@ -384,17 +482,44 @@ impl State {
         p: &Plan,
         adapter: &Adapter,
         view: &LedgerView,
+        cal: &Calendar,
+        cache: &InputCache,
     ) -> Result<Vec<AnalyticalFlag>> {
         let mut result = vec![];
         let fp = p.fingerprint()?;
-        for (date, closed) in &self.closed {
+        let mut contexts: Vec<_> = self
+            .closed
+            .iter()
+            .map(|(date, closed)| {
+                (
+                    *date,
+                    closed.cutoff,
+                    closed.selected.clone(),
+                    closed.selected_by_arm.clone(),
+                )
+            })
+            .collect();
+        if let Some(day) = self
+            .active
+            .as_ref()
+            .filter(|d| d.core.revision_audit.is_some())
+        {
+            contexts.push((
+                day.date,
+                p.cutoff(cal, day.date),
+                day.core.selected_fields.clone(),
+                Some(arm_masks(&day.core, cal, cache)?),
+            ));
+        }
+        for (date, cutoff, selected, masks) in contexts {
             for ComponentRevision {
                 audit_sha256,
                 label_utc,
                 received_at_utc,
                 source_transaction,
+                changed_fields,
                 ..
-            } in adapter.component_revisions(&closed.selected, view.source_transaction)?
+            } in adapter.component_revisions(&selected, view.source_transaction)?
             {
                 let id = hash(&(&fp, date, &audit_sha256))?;
                 if self.flags.contains_key(&id) {
@@ -402,8 +527,8 @@ impl State {
                 }
                 result.push(AnalyticalFlag {
                     id,
-                    date: *date,
-                    class: if received_at_utc < closed.cutoff {
+                    date,
+                    class: if received_at_utc < cutoff {
                         "late_discovered_pre_cutoff_consumed_revision"
                     } else {
                         "post_cutoff_consumed_revision"
@@ -415,6 +540,20 @@ impl State {
                     original_received_at_utc: received_at_utc,
                     canonical_rewrite: false,
                     economic_rewrite: false,
+                    affected_arms: masks
+                        .as_ref()
+                        .map(|masks| {
+                            ARMS.iter()
+                                .zip(masks)
+                                .filter(|(_, mask)| {
+                                    mask.get(&label_utc)
+                                        .is_some_and(|fields| fields & changed_fields != 0)
+                                })
+                                .map(|(arm, _)| *arm)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    changed_fields: masks.as_ref().map(|_| changed_fields),
                 });
             }
         }
@@ -457,7 +596,11 @@ impl State {
                 );
                 if self.active.is_none() {
                     ensure!(
-                        matches!(op, CoreOp::Freeze { .. }),
+                        matches!(
+                            op,
+                            CoreOp::Freeze { .. }
+                                | CoreOp::FreezeAsObservedWithRevisionAuditV1 { .. }
+                        ),
                         "IMO campaign missing initial Freeze"
                     );
                     self.active = Some(Day {
@@ -524,6 +667,33 @@ impl State {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let masks = if day.core.revision_audit.is_some() {
+                        Some(arm_masks(&day.core, cal, cache)?)
+                    } else {
+                        None
+                    };
+                    let arm_revision_audit = masks
+                        .as_ref()
+                        .map(|m| {
+                            let source_tx = match op {
+                                CoreOp::Finalize { view, .. }
+                                | CoreOp::FinalizeAfterSealedProof { view } => {
+                                    view.source_transaction
+                                }
+                                _ => unreachable!("finalized core operation"),
+                            };
+                            Ok::<_, anyhow::Error>([
+                                RevisionAudit::observed(adapter, &m[0], source_tx, eligible)?,
+                                RevisionAudit::observed(adapter, &m[1], source_tx, eligible)?,
+                                RevisionAudit::observed(
+                                    adapter,
+                                    &m[2],
+                                    source_tx,
+                                    eligible && day.core.oi_valid,
+                                )?,
+                            ])
+                        })
+                        .transpose()?;
                     let summary = Summary {
                         date: *date,
                         quality,
@@ -536,6 +706,11 @@ impl State {
                         oi_status: day.core.oi_status.clone(),
                         observed_model_bars: day.core.next_slot,
                         input_audit: day.core.input_audit.clone(),
+                        revision_audit: day.core.revision_audit.clone().map(|mut audit| {
+                            audit.finish(eligible);
+                            audit
+                        }),
+                        arm_revision_audit,
                     };
                     self.closed.insert(
                         *date,
@@ -543,6 +718,7 @@ impl State {
                             summary: summary.clone(),
                             cutoff: p.cutoff(cal, *date),
                             selected: day.core.selected_fields.clone(),
+                            selected_by_arm: masks,
                         },
                     );
                     out.summary = Some(summary);
@@ -586,6 +762,8 @@ impl State {
                     oi_status: "not_frozen".into(),
                     observed_model_bars: 0,
                     input_audit: None,
+                    revision_audit: None,
+                    arm_revision_audit: None,
                 };
                 self.closed.insert(
                     *date,
@@ -593,6 +771,7 @@ impl State {
                         summary: summary.clone(),
                         cutoff: p.cutoff(cal, *date),
                         selected: BTreeMap::new(),
+                        selected_by_arm: None,
                     },
                 );
                 out.date = Some(*date);
@@ -602,12 +781,20 @@ impl State {
                 adapter.verify_view(cache, view, at)?;
                 ensure!(
                     !flags.is_empty()
-                        && flags == &self.flags_at(p, adapter, view)?
+                        && flags == &self.flags_at(p, adapter, view, cal, cache)?
                         && self.flags.len() + flags.len() <= MAX_FLAGS,
                     "IMO analytical flag mismatch/budget"
                 );
                 for flag in flags {
                     self.flags.insert(flag.id.clone(), flag.clone());
+                }
+                if let Some(day) = self
+                    .active
+                    .as_mut()
+                    .filter(|d| d.core.revision_audit.is_some())
+                {
+                    day.core
+                        .check_revisions(adapter, view, p.cutoff(cal, day.date))?;
                 }
                 out.flags = flags.clone();
             }
@@ -634,6 +821,10 @@ impl State {
                 Operation::Core {
                     date,
                     op: CoreOp::Freeze { read, .. },
+                }
+                | Operation::Core {
+                    date,
+                    op: CoreOp::FreezeAsObservedWithRevisionAuditV1 { read, .. },
                 } if recovered
                     || durable >= p.cutoff(cal, *date) + 600
                     || durable - read.started > p.reader.max_queue_age_seconds

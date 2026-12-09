@@ -9,9 +9,17 @@ pub struct Driver {
     seals: TransactionLog<Seal>,
     state: State,
     clock: fn() -> i64,
-    flag_scan_cache: Option<(usize, usize)>,
+    flag_scan_cache: Option<(usize, usize, Option<NaiveDate>)>,
+    as_observed_future: bool,
 }
 impl Driver {
+    pub fn enable_as_observed_revision_audit(&mut self) {
+        self.as_observed_future = true;
+    }
+    #[cfg(test)]
+    pub(super) fn qualification_state(&self) -> &State {
+        &self.state
+    }
     #[cfg(test)]
     pub(super) fn qualification_commit(
         &mut self,
@@ -71,6 +79,7 @@ impl Driver {
             state: State::default(),
             clock,
             flag_scan_cache: None,
+            as_observed_future: false,
         })
     }
     pub fn open(root: &Path, plan: Plan, admission: Admission, adapter: &Adapter) -> Result<Self> {
@@ -117,6 +126,7 @@ impl Driver {
             state: State::default(),
             clock,
             flag_scan_cache: None,
+            as_observed_future: false,
         };
         let cache = adapter.pair_cache()?;
         for tx in txs {
@@ -211,6 +221,10 @@ impl Driver {
                 op: CoreOp::Freeze { read, .. } | CoreOp::Observe { read },
                 ..
             }
+            | Operation::Core {
+                op: CoreOp::FreezeAsObservedWithRevisionAuditV1 { read, .. },
+                ..
+            }
             | Operation::TerminalProof { read, .. } => Some(read),
             _ => None,
         };
@@ -253,6 +267,10 @@ impl Driver {
     }
     fn advance(&mut self, adapter: &mut Adapter) -> Result<()> {
         ensure!(
+            self.as_observed_future || !self.state.uses_as_observed(),
+            "as-observed revision policy cannot automatically downgrade after Freeze"
+        );
+        ensure!(
             hash(adapter.plan())? == hash(&self.plan.reader)?,
             "IMO source plan changed"
         );
@@ -261,9 +279,16 @@ impl Driver {
         let scan = (
             adapter.component_audit_count_at(view.source_transaction),
             self.state.closed.len(),
+            self.state
+                .active
+                .as_ref()
+                .filter(|d| d.core.revision_audit.is_some())
+                .map(|d| d.date),
         );
         if self.flag_scan_cache != Some(scan) {
-            let flags = self.state.flags_at(&self.plan, adapter, &view)?;
+            let flags = self
+                .state
+                .flags_at(&self.plan, adapter, &view, &self.calendar, &cache)?;
             if !flags.is_empty() {
                 self.commit(
                     adapter,
@@ -305,19 +330,22 @@ impl Driver {
                     &self.calendar,
                     self.plan.qualified_oi_root.as_deref(),
                 );
-                if !self.commit(
-                    adapter,
-                    &cache,
-                    Operation::Core {
-                        date,
-                        op: CoreOp::Freeze {
-                            read,
-                            barrier,
-                            oi,
-                            dependency_mask: super::super::DependencyMask::CanonicalSourceIdsV1,
-                        },
-                    },
-                )? {
+                let op = if self.as_observed_future {
+                    CoreOp::FreezeAsObservedWithRevisionAuditV1 {
+                        read,
+                        barrier,
+                        oi,
+                        dependency_mask: DependencyMask::CanonicalSourceIdsV1,
+                    }
+                } else {
+                    CoreOp::Freeze {
+                        read,
+                        barrier,
+                        oi,
+                        dependency_mask: DependencyMask::CanonicalSourceIdsV1,
+                    }
+                };
+                if !self.commit(adapter, &cache, Operation::Core { date, op })? {
                     break;
                 }
                 continue;
@@ -430,6 +458,12 @@ impl Driver {
                 .active
                 .as_ref()
                 .and_then(|d| d.core.input_audit.clone()),
+            revision_audit: self
+                .state
+                .active
+                .as_ref()
+                .and_then(|d| d.core.revision_audit.clone()),
+            revision_analytics: self.state.revision_analytics(),
         }
     }
     pub fn summaries(&self) -> BTreeMap<NaiveDate, Summary> {

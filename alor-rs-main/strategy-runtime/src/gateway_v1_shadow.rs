@@ -11,6 +11,7 @@ mod contract;
 mod input_admission;
 pub mod pair;
 pub mod redis_source;
+mod revision_admission;
 
 pub use adapter::{
     AcceptedInput, Adapter, DayQuality, ReaderPlan, ReaderStatus, Snapshot, SourceState,
@@ -20,6 +21,7 @@ pub use contract::{
     TerminalPolicy,
 };
 pub use input_admission::{InputAdmissionPolicy, InputContinuity, SessionInputAudit};
+pub use revision_admission::{RevisionAdmissionPolicy, RevisionAnalytics, RevisionAudit};
 
 pub(crate) fn hash(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))

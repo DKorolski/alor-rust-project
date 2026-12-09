@@ -71,12 +71,24 @@ fn timely_recovery_imo_unsealed_tail_preserves_audit_once_and_stays_incomplete()
 #[test]
 fn timely_recovery_imo_complete_forward_and_recovered_days_have_identical_numerics() {
     let mut results = vec![];
-    for (opt_in, recover) in [(false, false), (true, false), (true, true)] {
+    for (opt_in, recover, as_observed) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let mut p = plan();
         if opt_in {
             p.reader.input_admission_policy = InputAdmissionPolicy::TimelyOrdinaryRecovery;
         }
         let mut fixture = Fixture::with_plan(p);
+        if as_observed {
+            fixture
+                .driver
+                .as_mut()
+                .unwrap()
+                .enable_as_observed_revision_audit();
+        }
         fixture.freeze("2026-11-09");
         for n in 0..101 {
             if n != 24 {
@@ -94,6 +106,13 @@ fn timely_recovery_imo_complete_forward_and_recovered_days_have_identical_numeri
                 fixture.tick();
                 let before = fixture.outputs();
                 fixture.restart();
+                if as_observed {
+                    fixture
+                        .driver
+                        .as_mut()
+                        .unwrap()
+                        .enable_as_observed_revision_audit();
+                }
                 fixture.tick();
                 assert_eq!(fixture.outputs(), before);
             }
@@ -123,6 +142,7 @@ fn timely_recovery_imo_complete_forward_and_recovered_days_have_identical_numeri
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(results[0], results[2]);
+    assert_eq!(results[0], results[3]);
 }
 
 #[test]

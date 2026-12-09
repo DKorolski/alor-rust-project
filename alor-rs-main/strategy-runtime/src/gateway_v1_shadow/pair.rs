@@ -14,7 +14,8 @@ use serde_json::{json, Value};
 
 use super::{
     adapter::pair_inputs::{InputCache, LedgerView, ReadWitness},
-    hash, is_hash, local, Adapter, ReaderPlan, SessionInputAudit,
+    hash, is_hash, local, Adapter, ReaderPlan, RevisionAdmissionPolicy, RevisionAnalytics,
+    RevisionAudit, SessionInputAudit,
 };
 use crate::{
     ri_context::{
@@ -249,6 +250,8 @@ pub struct PairStatus {
     pub branch_counters: Option<[BranchCounters; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_revision_flags: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_analytics: Option<RevisionAnalytics>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -276,6 +279,11 @@ enum Operation {
         read: ReadWitness,
     },
     FreezeIndependentBranchesV1 {
+        day: NaiveDate,
+        barrier: ReceiptBarrier,
+        read: ReadWitness,
+    },
+    FreezeAsObservedWithRevisionAuditV1 {
         day: NaiveDate,
         barrier: ReceiptBarrier,
         read: ReadWitness,
@@ -691,7 +699,28 @@ impl State {
                 });
             }
             Operation::FreezeIndependentBranchesV1 { day, barrier, read } => {
-                self.freeze_independent(plan, adapter, cache, *day, barrier, read, at)?;
+                self.freeze_independent(
+                    plan,
+                    adapter,
+                    cache,
+                    *day,
+                    barrier,
+                    read,
+                    at,
+                    RevisionAdmissionPolicy::StrictSelectedContextV0,
+                )?;
+            }
+            Operation::FreezeAsObservedWithRevisionAuditV1 { day, barrier, read } => {
+                self.freeze_independent(
+                    plan,
+                    adapter,
+                    cache,
+                    *day,
+                    barrier,
+                    read,
+                    at,
+                    RevisionAdmissionPolicy::AsObservedWithRevisionAudit,
+                )?;
             }
             Operation::BranchContextRevisionsV1 { view } => {
                 adapter.verify_view(cache, view, at)?;
@@ -727,6 +756,9 @@ impl State {
                 for flag in observed {
                     self.independent_flags.insert(flag.id.clone(), flag.clone());
                 }
+                if let Some(branches) = self.active.as_mut().and_then(|d| d.independent.as_mut()) {
+                    branches.refresh_revision_audit(adapter, view.source_transaction)?;
+                }
                 flags = observed.clone();
             }
             Operation::Observe { sequence, read } => {
@@ -758,7 +790,16 @@ impl State {
                     .numerical_candidate(&plan.reader)
                     .context("V1 pair input not prospective")?;
                 if let Some(branches) = &mut d.independent {
-                    delta = branches.observe(plan, d.date, input, read, bar, at, d.next_slot)?;
+                    delta = branches.observe(
+                        plan,
+                        adapter,
+                        d.date,
+                        input,
+                        read,
+                        bar,
+                        at,
+                        d.next_slot,
+                    )?;
                 } else {
                     let before = d.states()?.context("V1 pair models absent")?;
                     for session in d.sessions.as_mut().unwrap() {
@@ -999,9 +1040,15 @@ pub struct PairDriver {
     state: State,
     clock: fn() -> i64,
     independent_future: bool,
+    revision_future: RevisionAdmissionPolicy,
     independent_audit_scan: Option<(usize, usize, Option<NaiveDate>)>,
 }
 impl PairDriver {
+    pub fn enable_as_observed_revision_audit(&mut self) -> Result<()> {
+        self.enable_independent_admission()?;
+        self.revision_future = RevisionAdmissionPolicy::AsObservedWithRevisionAudit;
+        Ok(())
+    }
     /// Only future USD H4/W4 Freeze/Skip operations select the new semantics.
     pub fn enable_independent_admission(&mut self) -> Result<()> {
         ensure!(
@@ -1086,6 +1133,7 @@ impl PairDriver {
             seals,
             clock,
             independent_future: false,
+            revision_future: RevisionAdmissionPolicy::StrictSelectedContextV0,
             independent_audit_scan: None,
         })
     }
@@ -1141,6 +1189,7 @@ impl PairDriver {
             seals,
             clock,
             independent_future: false,
+            revision_future: RevisionAdmissionPolicy::StrictSelectedContextV0,
             independent_audit_scan: None,
         };
         for tx in transactions {
@@ -1245,6 +1294,7 @@ impl PairDriver {
             Operation::Bootstrap { read, .. }
             | Operation::Freeze { read, .. }
             | Operation::FreezeIndependentBranchesV1 { read, .. }
+            | Operation::FreezeAsObservedWithRevisionAuditV1 { read, .. }
             | Operation::Observe { read, .. }
             | Operation::TerminalProof { read } => Some(read),
             _ => None,
@@ -1335,6 +1385,10 @@ impl PairDriver {
         Ok(self.status())
     }
     fn advance(&mut self, adapter: &mut Adapter) -> Result<()> {
+        ensure!(
+            self.revision_future.as_observed() || !self.state.uses_as_observed(),
+            "as-observed revision policy cannot automatically downgrade after Freeze"
+        );
         ensure!(
             hash(adapter.plan())? == hash(&self.plan.reader)?,
             "V1 pair source plan changed"
@@ -1430,7 +1484,13 @@ impl PairDriver {
                 }
                 let barrier = adapter.pair_cutoff(cutoff, now)?;
                 self.ingest_to(adapter, &cache, barrier.last_sequence)?;
-                let freeze = if self.independent_future {
+                let freeze = if self.revision_future.as_observed() {
+                    Operation::FreezeAsObservedWithRevisionAuditV1 {
+                        day: self.state.next_day,
+                        barrier,
+                        read,
+                    }
+                } else if self.independent_future {
                     Operation::FreezeIndependentBranchesV1 {
                         day: self.state.next_day,
                         barrier,
@@ -1607,6 +1667,7 @@ impl PairDriver {
                 .map(IndependentDay::statuses),
             branch_counters,
             branch_revision_flags,
+            revision_analytics: self.state.revision_analytics(),
         }
     }
     pub fn summaries(&self) -> &BTreeMap<NaiveDate, DaySummary> {

@@ -7,6 +7,9 @@ pub struct PairWorker {
     model: PairDriver,
 }
 impl PairWorker {
+    pub fn enable_as_observed_revision_audit(&mut self) -> Result<()> {
+        self.model.enable_as_observed_revision_audit()
+    }
     pub fn enable_independent_admission(&mut self) -> Result<()> {
         self.model.enable_independent_admission()
     }

@@ -27,6 +27,8 @@ pub struct BranchOutput {
     pub frozen_if_not_admitted: Option<Frozen>,
     pub economics: Option<BranchEconomics>,
     pub input_audit: Option<SessionInputAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_audit: Option<RevisionAudit>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +53,8 @@ pub struct BranchStatus {
     pub observed_model_bars: usize,
     pub terminal_proof_known: bool,
     pub input_audit: Option<SessionInputAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_audit: Option<RevisionAudit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +81,7 @@ struct Branch {
     next_slot: usize,
     proof_known: bool,
     audit: Option<SessionInputAudit>,
+    revision_audit: Option<RevisionAudit>,
 }
 
 #[derive(Clone)]
@@ -189,11 +194,32 @@ impl Branch {
             frozen_if_not_admitted: state.is_none().then(|| self.frozen.clone()),
             economics: state.as_ref().map(economics).transpose()?,
             input_audit: self.audit.clone(),
+            revision_audit: self.revision_audit.clone(),
         })
     }
 }
 
 impl IndependentDay {
+    pub(super) fn as_observed(&self) -> bool {
+        self.branches.iter().all(|b| b.revision_audit.is_some())
+    }
+    pub(super) fn refresh_revision_audit(
+        &mut self,
+        adapter: &Adapter,
+        source_tx: u64,
+    ) -> Result<()> {
+        for branch in &mut self.branches {
+            if branch.revision_audit.is_some() {
+                branch.revision_audit = Some(RevisionAudit::observed(
+                    adapter,
+                    &branch.selected,
+                    source_tx,
+                    false,
+                )?);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn statuses(&self) -> [BranchStatus; 2] {
         [0, 1].map(|arm| {
             let b = &self.branches[arm];
@@ -205,6 +231,7 @@ impl IndependentDay {
                 observed_model_bars: b.next_slot,
                 terminal_proof_known: b.proof_known,
                 input_audit: b.audit.clone(),
+                revision_audit: b.revision_audit.clone(),
             }
         })
     }
@@ -228,11 +255,13 @@ impl IndependentDay {
             .branches
             .iter()
             .map(|b| {
-                Ok::<_, anyhow::Error>(
-                    json!({"frozen":b.frozen,"selected":b.selected,"quality":b.quality,
+                let mut value = json!({"frozen":b.frozen,"selected":b.selected,"quality":b.quality,
                 "next_slot":b.next_slot,"proof_known":b.proof_known,"input_audit":b.audit,
-                "state":b.session.as_ref().map(NumericalSession::state).transpose()?}),
-                )
+                "state":b.session.as_ref().map(NumericalSession::state).transpose()?});
+                if let Some(audit) = &b.revision_audit {
+                    value["revision_audit"] = serde_json::to_value(audit)?;
+                }
+                Ok::<_, anyhow::Error>(value)
             })
             .collect::<Result<_>>()?;
         Ok(json!(witnesses))
@@ -271,7 +300,8 @@ impl IndependentDay {
         cutoff: i64,
     ) -> Result<bool> {
         for branch in &self.branches {
-            if branch.quality == SessionQuality::Active
+            if branch.revision_audit.is_none()
+                && branch.quality == SessionQuality::Active
                 && !adapter
                     .revisions_at(&branch.selected, source_tx, cutoff)?
                     .is_empty()
@@ -289,7 +319,8 @@ impl IndependentDay {
     ) -> Result<bool> {
         let mut changed = false;
         for branch in &mut self.branches {
-            if branch.quality == SessionQuality::Active
+            if branch.revision_audit.is_none()
+                && branch.quality == SessionQuality::Active
                 && !adapter
                     .revisions_at(&branch.selected, source_tx, cutoff)?
                     .is_empty()
@@ -304,6 +335,7 @@ impl IndependentDay {
     pub(super) fn observe(
         &mut self,
         plan: &PairPlan,
+        adapter: &Adapter,
         date: NaiveDate,
         input: &AcceptedInput,
         read: &ReadWitness,
@@ -350,6 +382,14 @@ impl IndependentDay {
             if let Some(audit) = &mut branch.audit {
                 audit.record(input, read, at)?;
             }
+            if branch.revision_audit.is_some() {
+                branch.revision_audit = Some(RevisionAudit::observed(
+                    adapter,
+                    &branch.selected,
+                    read.ledger.source_transaction,
+                    false,
+                )?);
+            }
             branch.next_slot += 1;
         }
         Ok(records)
@@ -372,9 +412,10 @@ impl IndependentDay {
             if branch.quality != SessionQuality::Active {
                 continue;
             }
-            let conflict = !adapter
-                .revisions_at(&branch.selected, source_tx, cutoff)?
-                .is_empty();
+            let conflict = branch.revision_audit.is_none()
+                && !adapter
+                    .revisions_at(&branch.selected, source_tx, cutoff)?
+                    .is_empty();
             let complete = !conflict
                 && branch.next_slot == DAY_BARS
                 && branch.proof_known
@@ -396,6 +437,14 @@ impl IndependentDay {
                     label: None,
                 }
             };
+            if branch.revision_audit.is_some() {
+                output.revision_audit = Some(RevisionAudit::observed(
+                    adapter,
+                    &branch.selected,
+                    source_tx,
+                    output.quality == SessionQuality::Clean,
+                )?);
+            }
         }
         Ok(outputs)
     }
@@ -415,6 +464,7 @@ pub(super) fn skipped_outputs(reason: &str) -> [BranchOutput; 2] {
         frozen_if_not_admitted: None,
         economics: None,
         input_audit: None,
+        revision_audit: None,
     })
 }
 
@@ -429,6 +479,7 @@ impl State {
         barrier: &ReceiptBarrier,
         read: &ReadWitness,
         at: i64,
+        revision_policy: RevisionAdmissionPolicy,
     ) -> Result<()> {
         ensure!(
             matches!(&plan.model, Config::Usdrubf { settings } if settings.mr_horizon == 4),
@@ -481,9 +532,10 @@ impl State {
                 *union.entry(label).or_default() |= fields;
             }
             let ready = frozen.ready() && (arm != 0 || current_regulars);
-            let conflict = !adapter
-                .revisions_at(&selected, read.ledger.source_transaction, cutoff)?
-                .is_empty();
+            let conflict = !revision_policy.as_observed()
+                && !adapter
+                    .revisions_at(&selected, read.ledger.source_transaction, cutoff)?
+                    .is_empty();
             let quality = if !ready {
                 SessionQuality::NotAdmitted {
                     reason: if arm == 0 && !current_regulars {
@@ -509,6 +561,16 @@ impl State {
             } else {
                 None
             };
+            let revision_audit = if revision_policy.as_observed() {
+                Some(RevisionAudit::observed(
+                    adapter,
+                    &selected,
+                    read.ledger.source_transaction,
+                    false,
+                )?)
+            } else {
+                None
+            };
             branches.push(Branch {
                 frozen,
                 selected,
@@ -517,6 +579,7 @@ impl State {
                 next_slot: 0,
                 proof_known: false,
                 audit: SessionInputAudit::new(&plan.reader),
+                revision_audit,
             });
         }
         let branches = IndependentDay {
@@ -618,5 +681,59 @@ impl State {
         }
         result.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(result)
+    }
+
+    pub(super) fn uses_as_observed(&self) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|d| d.independent.as_ref())
+            .is_some_and(IndependentDay::as_observed)
+            || self.summaries.values().any(|d| {
+                d.branches
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|b| b.revision_audit.is_some()))
+            })
+    }
+
+    pub(super) fn revision_analytics(&self) -> Option<RevisionAnalytics> {
+        if !self.uses_as_observed() {
+            return None;
+        }
+        let mut result = RevisionAnalytics::new();
+        for (date, summary) in &self.summaries {
+            let Some(branches) = summary
+                .branches
+                .as_ref()
+                .filter(|b| b.iter().any(|b| b.revision_audit.is_some()))
+            else {
+                result.historical_strict_or_unfrozen_sessions += 1;
+                continue;
+            };
+            let mut revised = false;
+            for b in branches {
+                let affected = b
+                    .revision_audit
+                    .as_ref()
+                    .is_some_and(|a| a.selected_context_revision_count > 0)
+                    || self
+                        .independent_flags
+                        .values()
+                        .any(|f| f.date == *date && f.arm == b.arm);
+                revised |= affected;
+                let arm = result.arms.entry(format!("{:?}", b.policy)).or_default();
+                arm.record(*date, b.quality == SessionQuality::Clean, affected);
+                if let Some(economics) = &b.economics {
+                    arm.record_net_x1_rub(
+                        b.quality == SessionQuality::Clean,
+                        affected,
+                        economics.net_rub,
+                    );
+                }
+            }
+            result
+                .price_common
+                .record(*date, summary.quality == SessionQuality::Clean, revised);
+        }
+        Some(result)
     }
 }

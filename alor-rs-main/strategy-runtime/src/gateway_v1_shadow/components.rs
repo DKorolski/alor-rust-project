@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::{
     adapter::pair_inputs::{InputCache, LedgerView, ReadWitness},
-    hash, Adapter, ReaderPlan, SessionInputAudit,
+    hash, Adapter, ReaderPlan, RevisionAudit, SessionInputAudit,
 };
 use crate::{
     ri_context::{
@@ -126,6 +126,8 @@ pub struct Output {
     pub operational_admission_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_audit: Option<SessionInputAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_audit: Option<RevisionAudit>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -136,6 +138,12 @@ enum Operation {
         barrier: ReceiptBarrier,
         oi: OiDecision,
         #[serde(default, skip_serializing_if = "DependencyMask::is_legacy")]
+        dependency_mask: DependencyMask,
+    },
+    FreezeAsObservedWithRevisionAuditV1 {
+        read: ReadWitness,
+        barrier: ReceiptBarrier,
+        oi: OiDecision,
         dependency_mask: DependencyMask,
     },
     Observe {
@@ -170,7 +178,7 @@ impl DependencyMask {
     fn select(
         self,
         cal: &Calendar,
-        contexts: &[FrozenComponents; 3],
+        contexts: &[FrozenComponents],
         cache: &InputCache,
     ) -> Result<BTreeMap<i64, u8>> {
         let mut fields = BTreeMap::new();
@@ -250,6 +258,7 @@ struct State {
     oi_allows: bool,
     oi_status: String,
     input_audit: Option<SessionInputAudit>,
+    revision_audit: Option<RevisionAudit>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -265,6 +274,7 @@ impl Default for State {
             oi_allows: false,
             oi_status: "not_frozen".into(),
             input_audit: None,
+            revision_audit: None,
         }
     }
 }
@@ -289,6 +299,15 @@ impl State {
         }
     }
     fn check_revisions(&mut self, adapter: &Adapter, view: &LedgerView, cutoff: i64) -> Result<()> {
+        if self.revision_audit.is_some() {
+            self.revision_audit = Some(RevisionAudit::observed(
+                adapter,
+                &self.selected_fields,
+                view.source_transaction,
+                false,
+            )?);
+            return Ok(());
+        }
         if !adapter
             .revisions_at(&self.selected_fields, view.source_transaction, cutoff)?
             .is_empty()
@@ -323,7 +342,19 @@ impl State {
                 barrier,
                 oi,
                 dependency_mask,
+            }
+            | Operation::FreezeAsObservedWithRevisionAuditV1 {
+                read,
+                barrier,
+                oi,
+                dependency_mask,
             } => {
+                let as_observed =
+                    matches!(op, Operation::FreezeAsObservedWithRevisionAuditV1 { .. });
+                ensure!(
+                    !as_observed || *dependency_mask == DependencyMask::CanonicalSourceIdsV1,
+                    "as-observed IMO Freeze requires canonical dependency masks"
+                );
                 adapter.verify_read(cache, read, at)?;
                 adapter.verify_pair_cutoff(barrier)?;
                 ensure!(
@@ -382,6 +413,14 @@ impl State {
                 };
                 let contexts = [build(ARMS[0])?, build(ARMS[1])?, build(ARMS[2])?];
                 self.selected_fields = dependency_mask.select(cal, &contexts, cache)?;
+                if as_observed {
+                    self.revision_audit = Some(RevisionAudit::observed(
+                        adapter,
+                        &self.selected_fields,
+                        read.ledger.source_transaction,
+                        false,
+                    )?);
+                }
                 self.quality = Quality::Active;
                 self.check_revisions(adapter, &read.ledger, cutoff)?;
                 if !contexts.iter().all(|c| c.dependency_ready) {
@@ -533,6 +572,9 @@ impl State {
             }
         }
         self.clock_floor = at;
+        if let Some(audit) = &mut self.revision_audit {
+            audit.finish(self.finalized && self.quality == Quality::Clean);
+        }
         Ok(Output {
             transaction: index,
             outbox_id: hash(&(plan.fingerprint()?, index))?,
@@ -557,6 +599,7 @@ impl State {
             order_emission_allowed: false,
             operational_admission_required: true,
             input_audit: self.input_audit.clone(),
+            revision_audit: self.revision_audit.clone(),
         })
     }
 }

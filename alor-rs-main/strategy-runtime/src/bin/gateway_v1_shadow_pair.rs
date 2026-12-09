@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use strategy_runtime::gateway_v1_shadow::pair::{ModelAdmission, PairPlan, PairWorker};
+use strategy_runtime::gateway_v1_shadow::RevisionAdmissionPolicy;
 
 fn read_json<T: DeserializeOwned>(path: &str) -> Result<T> {
     let mut raw = vec![];
@@ -51,6 +52,13 @@ async fn run() -> Result<()> {
     let independent_usd = matches!(&plan.model, strategy_runtime::shadow_reaction::Config::Usdrubf { settings }
         if settings.mr_horizon == 4 && settings.bo_wait == 4);
     let admission: ModelAdmission = read_json(&args[3])?;
+    let revision_option = env::var_os("ALOR_SHADOW_REVISION_ADMISSION_POLICY");
+    let revision_policy = RevisionAdmissionPolicy::parse(
+        revision_option
+            .as_ref()
+            .map(|v| v.to_str().context("revision policy must be UTF-8"))
+            .transpose()?,
+    )?;
     // Parse the connection before creating files. Credentials are never printed.
     let client = redis::Client::open(
         env::var("GATEWAY_V1_SHADOW_REDIS_URL")
@@ -63,6 +71,9 @@ async fn run() -> Result<()> {
     };
     if independent_usd {
         worker.enable_independent_admission()?;
+    }
+    if revision_policy.as_observed() {
+        worker.enable_as_observed_revision_audit()?;
     }
     let mut connection = None;
     let mut last_status = None;

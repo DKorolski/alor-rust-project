@@ -6,6 +6,7 @@ mod finalization;
 mod independent_admission;
 mod long_generation;
 mod owned_gateway;
+mod revision_admission;
 mod timely_recovery;
 
 fn plan(symbol: &str) -> PairPlan {

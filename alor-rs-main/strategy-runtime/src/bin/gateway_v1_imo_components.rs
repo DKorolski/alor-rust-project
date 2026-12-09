@@ -12,7 +12,7 @@ use std::{
 };
 use strategy_runtime::gateway_v1_shadow::{
     components::campaign::{Admission, Plan, Worker},
-    SourceState,
+    RevisionAdmissionPolicy, SourceState,
 };
 
 fn read_json<T: DeserializeOwned>(path: &str) -> Result<T> {
@@ -65,6 +65,13 @@ async fn run() -> Result<()> {
         "explicit IMO create/resume required"
     );
     let admission: Admission = read_json(&args[3])?;
+    let revision_option = env::var_os("ALOR_SHADOW_REVISION_ADMISSION_POLICY");
+    let revision_policy = RevisionAdmissionPolicy::parse(
+        revision_option
+            .as_ref()
+            .map(|v| v.to_str().context("revision policy must be UTF-8"))
+            .transpose()?,
+    )?;
     let client = redis::Client::open(
         env::var("GATEWAY_V1_SHADOW_REDIS_URL")
             .context("dedicated read-only GATEWAY_V1_SHADOW_REDIS_URL required")?,
@@ -74,6 +81,9 @@ async fn run() -> Result<()> {
     } else {
         Worker::open(Path::new(&args[4]), plan, admission)?
     };
+    if revision_policy.as_observed() {
+        worker.enable_as_observed_revision_audit();
+    }
     let mut connection = None;
     let mut last = None;
     let mut last_print = Instant::now();
