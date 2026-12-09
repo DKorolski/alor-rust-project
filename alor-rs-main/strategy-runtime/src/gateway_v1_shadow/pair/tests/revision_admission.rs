@@ -201,6 +201,60 @@ fn as_observed_usd_late_closed_revision_only_changes_revision_free_projection() 
 }
 
 #[test]
+fn as_observed_usd_selected_revision_keeps_real_pending_exit_through_timely_recovery() {
+    let mut x = monday(true);
+    f::set_clock(f::ts("2026-12-07", "06:50:00"));
+    let late = revision(&x, "2026-12-04", "08:00:00", "h", 150.);
+    x.freeze("2026-12-07");
+    for n in 0..24 {
+        x.priced_bar("2026-12-07", n, true, if n >= 21 { 97.1 } else { 101. });
+    }
+    let before = outputs(&x);
+    let model = &before[0].trace.as_ref().unwrap()["model"];
+    assert!(!model["position"].is_null());
+    assert_eq!(model["pending"]["Exit"]["action"], "2026-12-07T11:00:00");
+    x.audits.push(late);
+    x.poll_tick();
+    let revised = outputs(&x);
+    for arm in 0..2 {
+        assert_eq!(revised[arm].quality, SessionQuality::Active);
+        assert_eq!(revised[arm].trace, before[arm].trace);
+    }
+    x = restart(x);
+    assert_eq!(outputs(&x), revised);
+    let label = f::ts("2026-12-07", "11:00:00");
+    f::set_clock(label + 610);
+    let mut recovered = f::row(&x.plan.reader, label, "history_gap");
+    f::edit(&mut recovered, |v| {
+        v["payload"]["o"] = json!(105.);
+        v["payload"]["h"] = json!(105.02);
+        v["payload"]["l"] = json!(104.98);
+        v["payload"]["c"] = json!(105.);
+    });
+    x.rows.push(recovered);
+    x.poll_tick();
+    let out = outputs(&x);
+    let model = &out[0].trace.as_ref().unwrap()["model"];
+    assert!(model["position"].is_null() && model["pending"]["Exit"].is_null());
+    assert_eq!(out[0].trace.as_ref().unwrap()["trades_count"], 1);
+    assert_eq!(
+        out[0].input_audit.as_ref().unwrap().recovered_inputs.len(),
+        1
+    );
+    assert_eq!(
+        out[0]
+            .revision_audit
+            .as_ref()
+            .unwrap()
+            .selected_context_revision_count,
+        1
+    );
+    x = restart(x);
+    x.poll_tick();
+    assert_eq!(outputs(&x), out);
+}
+
+#[test]
 fn as_observed_usd_opt_in_does_not_reopen_existing_strict_not_admitted_freeze() {
     let mut x = monday(false);
     f::set_clock(f::ts("2026-12-07", "06:50:00"));
