@@ -6,6 +6,8 @@ an approval file or evidence that a candidate artifact is deployed.
 For the accepted Gateway V1/R2a/component campaign source lines and the separate
 OI producer/reader composition, see the
 [engineering publication index](accepted-shadow-engineering-publication-2026-12-02.md).
+For subsequent accepted numerical admission and observer contracts, see the
+[December 9 source update](accepted-shadow-engineering-publication-2026-12-09.md).
 The dated entries below retain their original scope; they are not a current
 production service inventory or permission to replace pinned artifacts.
 
