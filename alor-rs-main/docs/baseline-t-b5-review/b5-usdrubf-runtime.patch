@@ -1,0 +1,2716 @@
+diff --git a/alor-rs-main/configs/examples/runtime.b5.usdrubf.weekday_only.fixture.toml b/alor-rs-main/configs/examples/runtime.b5.usdrubf.weekday_only.fixture.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..07a522a355d7bf084f5f64ab7f7fe09ec3471740
+--- /dev/null
++++ b/alor-rs-main/configs/examples/runtime.b5.usdrubf.weekday_only.fixture.toml
+@@ -0,0 +1,50 @@
++# Local fixture, not a VPS deployment configuration.
++redis_url = "redis://127.0.0.1:16379/"
++source = "b5.usdrubf.h4w4.weekday_only"
++portfolio = "SHADOW"
++consumer_group = "b5.usdrubf.h4w4.weekday_only.reader"
++consumer_name = "b5.usdrubf.h4w4.weekday_only.worker"
++
++[streams]
++bars = "bt.md.bars.usdrubf.10m"
++snapshots = "none"
++health = "none"
++commands = "b5.usdrubf.h4w4.weekday_only.unused.commands"
++dlq_prefix = "b5.usdrubf.h4w4.weekday_only.dlq"
++runtime_state = "b5.usdrubf.h4w4.weekday_only.state"
++
++[read]
++block_ms = 20
++claim_idle_ms = 0
++claim_batch = 100
++
++[trim]
++runtime_state = 4
++
++[runtime]
++trade_mode = "paper"
++allow_live_orders = false
++allow_paper_orders = false
++
++[runtime.health]
++enabled = false
++
++[paper]
++enabled = false
++execution_mode = "live_only"
++
++[backtest]
++enabled = false
++
++[strategy.common]
++strategy_id = "b5.usdrubf.h4w4.weekday_only"
++strategy_kind = "usdrubf_h4w4_shadow"
++symbol = "USDRUBF"
++qty = 1.0
++timezone_offset_hours = 3
++
++[strategy.usdrubf_h4w4_shadow]
++policy = "weekday_only"
++first_model_session = "2026-12-14"
++dsvd_dates = ["2026-12-12", "2026-12-13"]
++excluded_dates = ["2026-11-28", "2026-11-29"]
+diff --git a/alor-rs-main/configs/examples/runtime.b5.usdrubf.weekend_context_no_trades.fixture.toml b/alor-rs-main/configs/examples/runtime.b5.usdrubf.weekend_context_no_trades.fixture.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..4bba0bbdf37741cf7ae946406920c924d0336f70
+--- /dev/null
++++ b/alor-rs-main/configs/examples/runtime.b5.usdrubf.weekend_context_no_trades.fixture.toml
+@@ -0,0 +1,50 @@
++# Local fixture, not a VPS deployment configuration.
++redis_url = "redis://127.0.0.1:16379/"
++source = "b5.usdrubf.h4w4.weekend_context_no_trades"
++portfolio = "SHADOW"
++consumer_group = "b5.usdrubf.h4w4.weekend_context_no_trades.reader"
++consumer_name = "b5.usdrubf.h4w4.weekend_context_no_trades.worker"
++
++[streams]
++bars = "bt.md.bars.usdrubf.10m"
++snapshots = "none"
++health = "none"
++commands = "b5.usdrubf.h4w4.weekend_context_no_trades.unused.commands"
++dlq_prefix = "b5.usdrubf.h4w4.weekend_context_no_trades.dlq"
++runtime_state = "b5.usdrubf.h4w4.weekend_context_no_trades.state"
++
++[read]
++block_ms = 20
++claim_idle_ms = 0
++claim_batch = 100
++
++[trim]
++runtime_state = 4
++
++[runtime]
++trade_mode = "paper"
++allow_live_orders = false
++allow_paper_orders = false
++
++[runtime.health]
++enabled = false
++
++[paper]
++enabled = false
++execution_mode = "live_only"
++
++[backtest]
++enabled = false
++
++[strategy.common]
++strategy_id = "b5.usdrubf.h4w4.weekend_context_no_trades"
++strategy_kind = "usdrubf_h4w4_shadow"
++symbol = "USDRUBF"
++qty = 1.0
++timezone_offset_hours = 3
++
++[strategy.usdrubf_h4w4_shadow]
++policy = "weekend_context_no_trades"
++first_model_session = "2026-12-14"
++dsvd_dates = ["2026-12-12", "2026-12-13"]
++excluded_dates = ["2026-11-28", "2026-11-29"]
+diff --git a/alor-rs-main/scripts/b5_usdrubf_common_economics.py b/alor-rs-main/scripts/b5_usdrubf_common_economics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..10bc97e195065286d861283f04582acfed2c5403
+--- /dev/null
++++ b/alor-rs-main/scripts/b5_usdrubf_common_economics.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""Compare saved B5 Runtime snapshot payloads without accessing Redis or any broker."""
++import argparse
++from collections import Counter
++import json
++from pathlib import Path
++
++
++MODEL = "cdd9b106b5a2602249921b5f663ff673a4807fb855c8b63ff2f7effdd13f1728"
++POLICIES = ("weekday_only", "weekend_context_no_trades")
++
++
++def load(path, policy):
++    row = json.loads(path.read_text())
++    state = row["strategy_state"]["payload"]["UsdrubfH4w4Shadow"]["checkpoint"]
++    if state["binding"]["policy"] != policy or state["model_sha256"] != MODEL:
++        raise ValueError(f"{path}: unexpected policy/model pin")
++    journal = state["journal"]
++    if any(v["journal_id"] != f"{policy}/{d}" for d, v in journal.items()):
++        raise ValueError(f"{path}: an economic journal ID does not match the policy and date")
++    return journal
++
++
++def aggregate(journal, common):
++    totals = {}
++    for component in ("MR", "BO"):
++        trades = [
++            trade for d in common for trade in journal[d]["model_reaction"]["trades"]
++            if trade["component"] == component
++        ]
++        totals[component] = {
++            "trades": len(trades),
++            **{f: round(sum(t[f] for t in trades), 2) for f in ("gross_rub", "fees_rub", "net_rub")},
++        }
++    return totals
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("weekday", type=Path)
++    parser.add_argument("weekend", type=Path)
++    args = parser.parse_args()
++    journals = [load(p, branch) for p, branch in zip((args.weekday, args.weekend), POLICIES)]
++    eligible = [{d for d, row in j.items() if row["eligible_for_price_comparison"]} for j in journals]
++    common = sorted(eligible[0] & eligible[1])
++    print(json.dumps({
++        "price_basis": "model_reaction_only_not_paper_or_broker_pnl",
++        "common_dates": common,
++        "policies": {
++            p: {
++                "own_eligible": len(dates),
++                "eligible_only_in_branch": sorted(dates - set(common)),
++                "incomplete": dict(Counter(row["reason"] for row in j.values() if not row["eligible_for_price_comparison"])),
++                "common_economics": aggregate(j, common),
++            }
++            for p, j, dates in zip(POLICIES, journals, eligible)
++        },
++    }, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/alor-rs-main/scripts/b5_usdrubf_weekend_reference.py b/alor-rs-main/scripts/b5_usdrubf_weekend_reference.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a2c17ec80e232d9638a3e00345c98fd62f89ab0
+--- /dev/null
++++ b/alor-rs-main/scripts/b5_usdrubf_weekend_reference.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++"""Use the unmodified frozen Python decisions with independently selected DSVD anchors."""
++
++import argparse
++import datetime as dt
++import importlib
++from pathlib import Path
++import sys
++from unittest.mock import patch
++
++import pandas as pd
++
++
++MODEL_ID = "usdrubf_previous_day07_h4_w4_shadow_v1"
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("bundle", type=Path)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    sys.path.insert(0, str(args.bundle.resolve()))
++    ref = importlib.import_module("reference_model")
++    config = next(c for c in ref.CANDIDATES if c.model_id == MODEL_ID)
++    raw = pd.read_csv(args.bundle / "raw_model_input.csv", parse_dates=["ts_local"]).set_index("ts_local")
++    assert raw.index.is_monotonic_increasing and raw.index.is_unique
++    regular = ref.prepare(raw, config.context_hour)
++    weekend = raw.loc[
++        (raw.index.dayofweek >= 5)
++        & (raw.index.time >= dt.time(9, 50))
++        & (raw.index.time <= dt.time(18, 50))
++    ]
++    anchors = {}
++    for day, frame in weekend.groupby(weekend.index.normalize()):
++        if len(frame) >= 44 and frame.index[0].time() <= dt.time(10) and frame.index[-1].time() == dt.time(18, 50):
++            anchors[day] = frame
++    dsvd_count = len(anchors)
++    trades, events, contexts = [], [], []
++    for day, frame in regular.groupby(regular.index.normalize()):
++        opening = 9 if day < pd.Timestamp("2026-07-14") else config.context_hour
++        expected = pd.date_range(day + pd.Timedelta(hours=opening), day + pd.Timedelta(hours=23, minutes=40), freq="10min")
++        assert frame.index.equals(expected), f"Invalid regular reference day: {day}"
++        previous = sorted(d for d in anchors if d < day)[-2:]
++        if len(previous) == 2 and day >= pd.Timestamp("2026-07-14"):
++            # Use frozen feature arithmetic on actual context bars, but never call the trading
++            # loop on the two context sessions (in particular, not on DSVD).
++            combined = pd.concat([anchors[d] for d in previous] + [frame])
++            ready = ref.features(combined, config.family).loc[frame.index]
++            row = ready.iloc[0]
++            contexts.append(dict(date=day.date(), previous=previous[-1].date(), previous2=previous[-2].date(),
++                                 anchor=row.mr_anchor, scale=row.scale, gate_return=row.gate_return))
++            with patch.object(ref, "prepare", return_value=frame), patch.object(ref, "features", return_value=ready):
++                t, e = ref._core_replay(frame, config)
++            if not t.empty:
++                trades.append(ref.account(t))
++            if not e.empty:
++                events.append(e)
++        anchors[day] = frame
++    args.output.mkdir(parents=True, exist_ok=True)
++    t, e = pd.concat(trades, ignore_index=True), pd.concat(events, ignore_index=True)
++    t.to_csv(args.output / "expected_trades.csv", index=False)
++    e.to_csv(args.output / "expected_events.csv", index=False)
++    pd.DataFrame(contexts).to_csv(args.output / "expected_contexts.csv", index=False)
++    print(f"DSVD anchors={dsvd_count}, trades={len(t)}, events={len(e)}, net_rub={t.net_rub.sum():.2f}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/alor-rs-main/strategy-runtime/Cargo.toml b/alor-rs-main/strategy-runtime/Cargo.toml
+index b5d3b42452a3b3fe31454548abb9621cfccb8b9c..44c241ab0393e5e1ac107b651d55d1c3f1212290 100644
+--- a/alor-rs-main/strategy-runtime/Cargo.toml
++++ b/alor-rs-main/strategy-runtime/Cargo.toml
+@@ -3,6 +3,10 @@ name = "strategy-runtime"
+ version = "0.1.0"
+ edition = "2021"
+ 
++[features]
++# Keep persisted B5 journal doubles identical after loading a Runtime checkpoint.
++b5-release = ["serde_json/float_roundtrip"]
++
+ [dependencies]
+ axum = "0.7"
+ alor-protocol = { path = "../alor-protocol" }
+diff --git a/alor-rs-main/strategy-runtime/src/bin/strategy_runtime_runner.rs b/alor-rs-main/strategy-runtime/src/bin/strategy_runtime_runner.rs
+index 427ee136565a347ec3acdd3cf6d312dbe1e15137..df83da26a2559a42a22721cbc34622bc2acd4dcd 100644
+--- a/alor-rs-main/strategy-runtime/src/bin/strategy_runtime_runner.rs
++++ b/alor-rs-main/strategy-runtime/src/bin/strategy_runtime_runner.rs
+@@ -9,6 +9,7 @@ use tracing_subscriber::EnvFilter;
+ 
+ use strategy_runtime::config::{load_runtime_config, ResolvedRuntimeConfig};
+ use strategy_runtime::runtime::StrategyRuntime;
++use strategy_runtime::StrategyKind;
+ 
+ const DEFAULT_CONFIG_PATH: &str = "strategy-runtime.toml";
+ 
+@@ -26,10 +27,20 @@ async fn main() -> Result<()> {
+         file_loaded,
+     } = load_runtime_config(config_path, allow_missing)?;
+ 
++    let b5 = config.strategy.strategy_kind == StrategyKind::UsdrubfH4w4Shadow;
++    anyhow::ensure!(
++        b5 == cfg!(feature = "b5-release"),
++        "B5 requires the dedicated b5-release build; that build accepts only the B5 strategy"
++    );
++    let redis_url_log = if b5 {
++        "[redacted for B5]"
++    } else {
++        config.redis_url.as_str()
++    };
+     info!(
+         config_path = %path.display(),
+         config_file_loaded = file_loaded,
+-        redis_url = config.redis_url,
++        redis_url = redis_url_log,
+         redis_url_source = %sources.redis_url,
+         portfolio = config.portfolio,
+         portfolio_source = %sources.portfolio,
+diff --git a/alor-rs-main/strategy-runtime/src/bin/usdrubf_shadow_replay/model.rs b/alor-rs-main/strategy-runtime/src/bin/usdrubf_shadow_replay/model.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7cfc9e683a7d23a8e96f43af26b4b4ed5bdbbecc
+--- /dev/null
++++ b/alor-rs-main/strategy-runtime/src/bin/usdrubf_shadow_replay/model.rs
+@@ -0,0 +1,726 @@
++//! Offline reaction model. No runtime host, Redis, gateway or order-command types.
++use anyhow::{ensure, Result};
++use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
++use serde::{Deserialize, Serialize};
++
++#[derive(Clone, Copy, Debug, Deserialize)]
++pub struct Bar {
++    #[serde(deserialize_with = "parse_label")]
++    pub ts_local: NaiveDateTime,
++    pub open: f64,
++    pub high: f64,
++    pub low: f64,
++    pub close: f64,
++    pub volume: f64,
++}
++
++fn parse_label<'de, D: serde::Deserializer<'de>>(
++    deserializer: D,
++) -> std::result::Result<NaiveDateTime, D::Error> {
++    let value = String::deserialize(deserializer)?;
++    NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S").map_err(serde::de::Error::custom)
++}
++
++#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
++#[serde(rename_all = "snake_case")]
++pub enum Family {
++    PreviousDay,
++    Vwap,
++}
++
++impl Family {
++    pub fn name(self) -> &'static str {
++        match self {
++            Self::PreviousDay => "previous_day",
++            Self::Vwap => "vwap",
++        }
++    }
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct Config {
++    pub model_id: String,
++    pub family: Family,
++    pub context_hour: u32,
++    pub clock_hour: u32,
++    pub mr_horizon: u32,
++    pub bo_wait: u32,
++    pub mr_start_delay: u32,
++}
++
++pub fn time(hour: u32, minute: u32) -> NaiveTime {
++    NaiveTime::from_hms_opt(hour, minute, 0).expect("validated model time")
++}
++
++pub fn opening(date: NaiveDate, hour: u32) -> u32 {
++    if date < NaiveDate::from_ymd_opt(2026, 7, 14).unwrap() {
++        9
++    } else {
++        hour
++    }
++}
++
++impl Config {
++    pub fn validate(&self) -> Result<()> {
++        ensure!(
++            matches!(self.context_hour, 7 | 9),
++            "unsupported context hour"
++        );
++        ensure!(
++            self.clock_hour == self.context_hour,
++            "clock/context mismatch"
++        );
++        ensure!(matches!(self.mr_horizon, 3 | 4), "unsupported MR horizon");
++        ensure!(matches!(self.bo_wait, 2 | 4), "unsupported BO wait");
++        ensure!(self.mr_start_delay == 0, "unsupported MR delay");
++        Ok(())
++    }
++
++    pub fn eligible(&self, bar: &Bar) -> bool {
++        bar.ts_local.weekday().num_days_from_monday() < 5
++            && bar.ts_local.time() >= time(opening(bar.ts_local.date(), self.context_hour), 0)
++            && bar.ts_local.time() < time(23, 50)
++    }
++}
++
++pub fn validate_raw(bars: &[Bar]) -> Result<()> {
++    ensure!(!bars.is_empty(), "empty input");
++    for (index, bar) in bars.iter().enumerate() {
++        ensure!(
++            index == 0 || bars[index - 1].ts_local < bar.ts_local,
++            "unordered/duplicate input"
++        );
++        ensure!(
++            bar.ts_local.minute().is_multiple_of(10)
++                && bar.ts_local.second() == 0
++                && bar.ts_local.nanosecond() == 0,
++            "non-M10 label"
++        );
++        ensure!(
++            [bar.open, bar.high, bar.low, bar.close, bar.volume]
++                .iter()
++                .all(|x| x.is_finite()),
++            "nonfinite OHLCV"
++        );
++        ensure!(
++            bar.low > 0.0
++                && bar.low <= bar.open
++                && bar.open <= bar.high
++                && bar.low <= bar.close
++                && bar.close <= bar.high,
++            "invalid OHLC"
++        );
++    }
++    Ok(())
++}
++
++pub fn validate_sessions(bars: &[Bar], cfg: &Config) -> Result<()> {
++    ensure!(!bars.is_empty(), "empty prepared input");
++    let mut index = 0;
++    while index < bars.len() {
++        let date = bars[index].ts_local.date();
++        let mut expected = date.and_time(time(opening(date, cfg.context_hour), 0));
++        while index < bars.len() && bars[index].ts_local.date() == date {
++            ensure!(
++                bars[index].ts_local == expected,
++                "incomplete model session {date}: expected {expected}"
++            );
++            expected += Duration::minutes(10);
++            index += 1;
++        }
++        ensure!(
++            expected == date.and_time(time(23, 50)),
++            "incomplete model session {date}"
++        );
++    }
++    Ok(())
++}
++
++#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
++pub enum Component {
++    MR,
++    BO,
++}
++
++#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
++#[serde(rename_all = "lowercase")]
++pub enum Side {
++    Long,
++    Short,
++}
++
++impl Side {
++    pub fn sign(self) -> f64 {
++        if self == Self::Long {
++            1.0
++        } else {
++            -1.0
++        }
++    }
++    pub fn name(self) -> &'static str {
++        if self == Self::Long {
++            "long"
++        } else {
++            "short"
++        }
++    }
++}
++
++#[derive(Clone, Debug, Serialize)]
++pub struct Entry {
++    pub owner: Component,
++    pub side: Side,
++    pub signal: NaiveDateTime,
++    pub action: NaiveDateTime,
++    pub scale: f64,
++    pub anchor: f64,
++    pub stop1: f64,
++    pub stop2: f64,
++}
++
++#[derive(Clone, Debug, Serialize)]
++pub struct Position {
++    pub entry: Entry,
++    pub price: f64,
++    pub stop: Option<f64>,
++    pub take: Option<f64>,
++}
++
++#[derive(Clone, Debug, Serialize)]
++pub struct Exit {
++    pub signal: NaiveDateTime,
++    pub action: NaiveDateTime,
++    pub reason: String,
++    pub ambiguous: bool,
++}
++
++#[derive(Clone, Debug, Serialize)]
++pub enum Pending {
++    Entry(Entry),
++    Exit(Exit),
++}
++
++#[derive(Clone, Serialize, Debug)]
++pub struct Event {
++    pub model_id: String,
++    pub role: String,
++    pub ts: NaiveDateTime,
++    pub signal_ts: NaiveDateTime,
++    pub component: Component,
++    pub side: Side,
++    pub price: Option<f64>,
++    pub reason: String,
++}
++
++#[derive(Clone, Serialize, Debug)]
++pub struct Trade {
++    pub model_id: String,
++    pub component: Component,
++    pub side: Side,
++    pub entry_signal_ts: NaiveDateTime,
++    pub scale: f64,
++    pub anchor: f64,
++    pub stop1: f64,
++    pub stop2: f64,
++    pub entry_ts: NaiveDateTime,
++    pub entry_price: f64,
++    pub stop_price: Option<f64>,
++    pub take_price: Option<f64>,
++    pub exit_ts: NaiveDateTime,
++    pub exit_signal_ts: NaiveDateTime,
++    pub exit_price: f64,
++    pub exit_reason: String,
++    pub gross_points: f64,
++    pub ambiguous_mr_bar: bool,
++    pub gross_rub: f64,
++    pub fees_rub: f64,
++    pub net_rub: f64,
++    pub tick_stress_net_rub: f64,
++    pub cost_x2_net_rub: f64,
++}
++
++#[derive(Clone, Debug, Default, Serialize)]
++pub struct Kahan {
++    pub sum: f64,
++    correction: f64,
++}
++
++impl Kahan {
++    fn add(&mut self, value: f64) {
++        // Match the frozen pandas grouped cumulative-sum arithmetic, not a rounded VWAP.
++        let adjusted = value - self.correction;
++        let next = self.sum + adjusted;
++        self.correction = next - self.sum - adjusted;
++        self.sum = next;
++    }
++}
++
++#[derive(Clone, Debug, Serialize)]
++pub struct Metrics {
++    pub first: NaiveDateTime,
++    pub last: NaiveDateTime,
++    pub open: f64,
++    pub high: f64,
++    pub low: f64,
++    pub close: f64,
++    pub count: usize,
++    pub numerator: Kahan,
++    pub volume: Kahan,
++}
++
++impl Metrics {
++    fn new(bar: &Bar) -> Self {
++        Self {
++            first: bar.ts_local,
++            last: bar.ts_local,
++            open: bar.open,
++            high: bar.high,
++            low: bar.low,
++            close: bar.close,
++            count: 0,
++            numerator: Kahan::default(),
++            volume: Kahan::default(),
++        }
++    }
++    fn update(&mut self, bar: &Bar) -> Result<()> {
++        self.last = bar.ts_local;
++        self.high = self.high.max(bar.high);
++        self.low = self.low.min(bar.low);
++        self.close = bar.close;
++        self.count += 1;
++        let volume = bar.volume.max(0.0);
++        self.numerator
++            .add(((bar.high + bar.low + bar.close) / 3.0) * volume);
++        self.volume.add(volume);
++        ensure!(
++            self.numerator.sum.is_finite() && self.volume.sum.is_finite(),
++            "feature overflow"
++        );
++        Ok(())
++    }
++    pub fn range(&self) -> f64 {
++        self.high - self.low
++    }
++    pub fn vwap(&self) -> f64 {
++        if self.volume.sum > 0.0 {
++            self.numerator.sum / self.volume.sum
++        } else {
++            self.close
++        }
++    }
++}
++
++#[derive(Clone, Debug, Serialize)]
++pub struct Engine {
++    pub cfg: Config,
++    pub metrics: Option<Metrics>,
++    pub previous: Option<Metrics>,
++    pub previous2: Option<Metrics>,
++    pub position: Option<Position>,
++    pub pending: Option<Pending>,
++    pub used_long: bool,
++    pub used_short: bool,
++    pub mr_scheduled: usize,
++    pub branch: &'static str,
++    pub trades: Vec<Trade>,
++    pub events: Vec<Event>,
++}
++
++impl Engine {
++    pub fn new(cfg: Config) -> Self {
++        Self {
++            cfg,
++            metrics: None,
++            previous: None,
++            previous2: None,
++            position: None,
++            pending: None,
++            used_long: false,
++            used_short: false,
++            mr_scheduled: 0,
++            branch: "not_evaluated",
++            trades: Vec::new(),
++            events: Vec::new(),
++        }
++    }
++
++    pub fn prior_return(&self) -> Option<f64> {
++        Some(self.previous.as_ref()?.close / self.previous2.as_ref()?.close - 1.0)
++    }
++
++    pub fn features(&self) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
++        let m = self.metrics.as_ref().expect("observed bar");
++        match self.cfg.family {
++            Family::PreviousDay => {
++                let anchor = self.previous.as_ref().map(|p| p.close);
++                (
++                    anchor,
++                    anchor,
++                    self.previous.as_ref().map(Metrics::range),
++                    self.prior_return().unwrap_or(0.0),
++                )
++            }
++            Family::Vwap => (
++                Some(m.vwap()),
++                Some(m.open),
++                Some(m.range()),
++                (m.close - m.open) / m.open,
++            ),
++        }
++    }
++
++    pub fn setups(&self) -> (bool, bool, bool) {
++        let m = self.metrics.as_ref().unwrap();
++        match self.features() {
++            (Some(mr), Some(bo), Some(r), g) if r > 0.0 && m.close > 0.0 => (
++                0.006 < r / m.close
++                    && r / m.close < 0.050
++                    && 0.0 < m.close - mr
++                    && m.close - mr < 0.035 * r,
++                g >= -0.020 && m.close > bo + 0.45 * r,
++                g <= 0.020 && m.close < bo - 0.45 * r,
++            ),
++            _ => (false, false, false),
++        }
++    }
++
++    pub fn clock(&self) -> u32 {
++        opening(
++            self.metrics.as_ref().unwrap().first.date(),
++            self.cfg.clock_hour,
++        )
++    }
++
++    pub fn mr_force(&self) -> NaiveTime {
++        time(self.clock() + self.cfg.mr_horizon - 1, 50)
++    }
++
++    fn observe(&mut self, bar: &Bar) -> Result<()> {
++        if self
++            .metrics
++            .as_ref()
++            .is_none_or(|m| m.first.date() != bar.ts_local.date())
++        {
++            ensure!(
++                self.position.is_none() && self.pending.is_none(),
++                "unresolved cross-day state"
++            );
++            self.previous2 = self.previous.take();
++            self.previous = self.metrics.take();
++            self.metrics = Some(Metrics::new(bar));
++            self.used_long = false;
++            self.used_short = false;
++            self.mr_scheduled = 0;
++        }
++        self.metrics.as_mut().unwrap().update(bar)
++    }
++
++    fn apply_pending(&mut self, bar: &Bar) -> Result<bool> {
++        let Some(pending) = self.pending.take() else {
++            return Ok(false);
++        };
++        match pending {
++            Pending::Entry(entry) => {
++                ensure!(
++                    entry.action == bar.ts_local && self.position.is_none(),
++                    "stale or overlapping entry"
++                );
++                let (stop, take) = if entry.owner == Component::MR {
++                    (
++                        Some(round_tick(bar.open + 0.43 * entry.scale)),
++                        Some(round_tick(bar.open - 0.16 * entry.scale)),
++                    )
++                } else {
++                    if entry.side == Side::Long {
++                        self.used_long = true;
++                    } else {
++                        self.used_short = true;
++                    }
++                    (None, None)
++                };
++                self.events.push(Event {
++                    model_id: self.cfg.model_id.clone(),
++                    role: "entry".into(),
++                    ts: bar.ts_local,
++                    signal_ts: entry.signal,
++                    component: entry.owner,
++                    side: entry.side,
++                    price: Some(bar.open),
++                    reason: if entry.owner == Component::MR {
++                        "mr_entry"
++                    } else {
++                        "bo_entry"
++                    }
++                    .into(),
++                });
++                self.position = Some(Position {
++                    entry,
++                    price: bar.open,
++                    stop,
++                    take,
++                });
++            }
++            Pending::Exit(exit) => {
++                ensure!(exit.action == bar.ts_local, "stale exit");
++                let p = self
++                    .position
++                    .take()
++                    .ok_or_else(|| anyhow::anyhow!("exit without position"))?;
++                let points = p.entry.side.sign() * (bar.open - p.price);
++                let gross = points * 1000.0;
++                let fees = (p.price + bar.open) * 1000.0 * 0.0000462 * 2.0;
++                self.trades.push(Trade {
++                    model_id: self.cfg.model_id.clone(),
++                    component: p.entry.owner,
++                    side: p.entry.side,
++                    entry_signal_ts: p.entry.signal,
++                    scale: p.entry.scale,
++                    anchor: p.entry.anchor,
++                    stop1: p.entry.stop1,
++                    stop2: p.entry.stop2,
++                    entry_ts: p.entry.action,
++                    entry_price: p.price,
++                    stop_price: p.stop,
++                    take_price: p.take,
++                    exit_ts: bar.ts_local,
++                    exit_signal_ts: exit.signal,
++                    exit_price: bar.open,
++                    exit_reason: exit.reason.clone(),
++                    gross_points: points,
++                    ambiguous_mr_bar: exit.ambiguous,
++                    gross_rub: gross,
++                    fees_rub: fees,
++                    net_rub: gross - fees,
++                    tick_stress_net_rub: gross - fees - 20.0,
++                    cost_x2_net_rub: gross - 2.0 * fees,
++                });
++                self.events.push(Event {
++                    model_id: self.cfg.model_id.clone(),
++                    role: "exit".into(),
++                    ts: bar.ts_local,
++                    signal_ts: exit.signal,
++                    component: p.entry.owner,
++                    side: p.entry.side,
++                    price: Some(bar.open),
++                    reason: exit.reason,
++                });
++            }
++        }
++        Ok(true)
++    }
++
++    fn exit_reason(&self, bar: &Bar) -> Option<(String, bool)> {
++        let p = self.position.as_ref()?;
++        let (reason, ambiguous) = if p.entry.owner == Component::MR {
++            let stopped = bar.high >= p.stop.unwrap();
++            let taken = bar.low <= p.take.unwrap();
++            (
++                if stopped {
++                    "mr_stop"
++                } else if taken {
++                    "mr_take"
++                } else if bar.ts_local.time() >= self.mr_force() {
++                    "mr_time_cutoff"
++                } else {
++                    return None;
++                }
++                .to_string(),
++                stopped && taken,
++            )
++        } else {
++            let touched = if p.entry.side == Side::Long {
++                bar.low <= p.entry.stop2
++            } else {
++                bar.high >= p.entry.stop2
++            };
++            (
++                if touched {
++                    format!("bo_stop2_{}", p.entry.side.name())
++                } else if bar.ts_local.minute() == 50
++                    && (bar.close - p.entry.stop1) * p.entry.side.sign() < 0.0
++                {
++                    format!("bo_stop1_{}", p.entry.side.name())
++                } else if bar.ts_local.time() >= time(23, 30) {
++                    "bo_eod_exit".into()
++                } else {
++                    return None;
++                },
++                false,
++            )
++        };
++        Some((reason, ambiguous))
++    }
++
++    fn decide(&mut self, bar: &Bar, next: Option<NaiveDateTime>) -> Result<()> {
++        let boundary = bar.ts_local + Duration::minutes(10);
++        if let Some((reason, ambiguous)) = self.exit_reason(bar) {
++            ensure!(
++                next == Some(boundary),
++                "no consecutive execution bar for exit"
++            );
++            self.pending = Some(Pending::Exit(Exit {
++                signal: bar.ts_local,
++                action: boundary,
++                reason,
++                ambiguous,
++            }));
++        }
++        if self.pending.is_some() || self.position.is_some() {
++            self.branch = if self.pending.is_some() {
++                "pending_active"
++            } else {
++                "position_active"
++            };
++            return Ok(());
++        }
++        let (mr_anchor, bo_anchor, scale, _) = self.features();
++        let Some(scale) = scale.filter(|r| r.is_finite() && *r > 0.0) else {
++            self.branch = "invalid_scale_or_price";
++            return Ok(());
++        };
++        let (mr, long, short) = self.setups();
++        let selected = if bar.ts_local.time() >= time(self.clock() + self.cfg.mr_start_delay, 0)
++            && bar.ts_local.time() <= time(self.clock() + self.cfg.mr_horizon - 1, 40)
++            && mr
++        {
++            Some((Component::MR, Side::Short))
++        } else if bar.ts_local.time() >= time(self.clock() + self.cfg.bo_wait, 0) {
++            if long && !self.used_long {
++                Some((Component::BO, Side::Long))
++            } else if short && !self.used_short {
++                Some((Component::BO, Side::Short))
++            } else {
++                None
++            }
++        } else {
++            None
++        };
++        let Some((owner, side)) = selected else {
++            self.branch = "no_eligible_candidate";
++            return Ok(());
++        };
++        let terminal = if owner == Component::MR {
++            time(self.clock() + self.cfg.mr_horizon, 0)
++        } else {
++            time(23, 30)
++        };
++        if boundary.time() >= terminal || next.is_none() {
++            self.events.push(Event {
++                model_id: self.cfg.model_id.clone(),
++                role: "entry_suppressed_terminal".into(),
++                ts: boundary,
++                signal_ts: bar.ts_local,
++                component: owner,
++                side,
++                price: None,
++                reason: "terminal_guard".into(),
++            });
++            self.branch = "entry_suppressed_terminal";
++            return Ok(());
++        }
++        ensure!(
++            next == Some(boundary),
++            "no consecutive execution bar for entry"
++        );
++        self.pending = Some(Pending::Entry(Entry {
++            owner,
++            side,
++            signal: bar.ts_local,
++            action: boundary,
++            scale,
++            anchor: if owner == Component::MR {
++                mr_anchor.unwrap()
++            } else {
++                bo_anchor.unwrap()
++            },
++            stop1: bo_anchor.unwrap() + side.sign() * 0.51 * scale,
++            stop2: bo_anchor.unwrap() - side.sign() * 0.35 * scale,
++        }));
++        if owner == Component::MR {
++            self.mr_scheduled += 1;
++            self.branch = "mr_selected";
++        } else {
++            self.branch = "bo_selected";
++        }
++        Ok(())
++    }
++
++    pub(super) fn start_frozen(&mut self, previous: Metrics, previous2: Metrics) -> Result<()> {
++        ensure!(
++            self.metrics.is_none(),
++            "frozen session requires a new engine"
++        );
++        ensure!(
++            self.position.is_none() && self.pending.is_none(),
++            "unresolved session"
++        );
++        ensure!(
++            self.cfg.family == Family::PreviousDay,
++            "frozen context requires Previous-day"
++        );
++        self.previous = Some(previous);
++        self.previous2 = Some(previous2);
++        Ok(())
++    }
++
++    pub(super) fn step_frozen(&mut self, bar: &Bar) -> Result<()> {
++        // Do not call observe(): its daily roll would overwrite the frozen anchors.
++        if self.metrics.is_none() {
++            self.metrics = Some(Metrics::new(bar));
++        }
++        self.metrics.as_mut().unwrap().update(bar)?;
++        self.branch = "not_evaluated";
++        self.apply_pending(bar)?;
++        let next =
++            (bar.ts_local.time() < time(23, 40)).then_some(bar.ts_local + Duration::minutes(10));
++        self.decide(bar, next)?;
++        if next.is_none() {
++            ensure!(
++                self.position.is_none() && self.pending.is_none(),
++                "unclosed frozen session"
++            );
++        }
++        Ok(())
++    }
++
++    pub fn replay(
++        &mut self,
++        bars: &[Bar],
++        mut emit: impl FnMut(&str, &Self, &Bar) -> Result<()>,
++    ) -> Result<()> {
++        self.cfg.validate()?;
++        validate_raw(bars)?;
++        validate_sessions(bars, &self.cfg)?;
++        ensure!(
++            bars.iter().all(|b| self.cfg.eligible(b)),
++            "unfiltered model bars"
++        );
++        for (index, bar) in bars.iter().enumerate() {
++            self.observe(bar)?;
++            self.branch = "not_evaluated";
++            emit("bar_start", self, bar)?;
++            if self.apply_pending(bar)? {
++                emit("pending_applied", self, bar)?;
++            }
++            emit("observed", self, bar)?;
++            let next = bars
++                .get(index + 1)
++                .filter(|b| b.ts_local.date() == bar.ts_local.date())
++                .map(|b| b.ts_local);
++            self.decide(bar, next)?;
++            emit("bar_end", self, bar)?;
++            if next.is_none() {
++                ensure!(
++                    self.position.is_none() && self.pending.is_none(),
++                    "unresolved end-of-session state"
++                );
++            }
++        }
++        Ok(())
++    }
++}
++
++pub fn round_tick(price: f64) -> f64 {
++    (price / 0.01 + 0.5).floor() * 0.01
++}
+diff --git a/alor-rs-main/strategy-runtime/src/config.rs b/alor-rs-main/strategy-runtime/src/config.rs
+index af2f1ffa7854a2d38ab85707b2fbc679a9b9c0b0..eb6b386b4dc264d51c786161574aeff47484b8e1 100644
+--- a/alor-rs-main/strategy-runtime/src/config.rs
++++ b/alor-rs-main/strategy-runtime/src/config.rs
+@@ -501,6 +501,7 @@ struct StrategyConfigFile {
+     alor_usdrubf_hybrid: Option<AlorUsdrubfHybridConfigFile>,
+     alor_skeleton: Option<AlorUsdrubfHybridConfigFile>,
+     ri_author41_42: Option<RiAuthor4142ConfigFile>,
++    usdrubf_h4w4_shadow: Option<crate::strategies::usdrubf_h4w4_shadow::Settings>,
+ }
+ 
+ #[derive(Debug, Default, Deserialize)]
+@@ -1687,6 +1688,14 @@ pub fn load_runtime_config(
+             if let Some(ri_file) = &strategy_file.ri_author41_42 {
+                 apply_ri_author41_42_config_file(&mut strategy, ri_file);
+             }
++            if let Some(settings) = &strategy_file.usdrubf_h4w4_shadow {
++                anyhow::ensure!(
++                    strategy.strategy_kind == StrategyKind::UsdrubfH4w4Shadow,
++                    "usdrubf_h4w4_shadow settings require the candidate strategy kind"
++                );
++                *strategy.specific_mut() =
++                    crate::StrategySpecificConfig::UsdrubfH4w4Shadow(settings.clone());
++            }
+         }
+         if let Some(runtime_file) = &file_config.runtime {
+             if let Some(value) = &runtime_file.trade_mode {
+@@ -2252,6 +2261,7 @@ pub fn load_runtime_config(
+     };
+ 
+     validate_trade_mode(&config)?;
++    crate::strategies::usdrubf_h4w4_shadow::validate_runtime(&config)?;
+     validate_timezone_offset_hours(&config)?;
+ 
+     Ok(ResolvedRuntimeConfig {
+@@ -2328,6 +2338,7 @@ fn parse_strategy_kind(value: &str) -> Result<StrategyKind> {
+         "alor_usdrubf_hybrid" | "alorusdrubfhybrid" => Ok(StrategyKind::AlorUsdrubfHybrid),
+         "alor_skeleton" | "alorskeleton" | "alor" => Ok(StrategyKind::AlorUsdrubfHybrid),
+         "ri_author41_42" | "riauthor4142" | "ri_author4142" => Ok(StrategyKind::RiAuthor4142),
++        "usdrubf_h4w4_shadow" => Ok(StrategyKind::UsdrubfH4w4Shadow),
+         _ => Err(anyhow!("unknown strategy_kind: {value}")),
+     }
+ }
+diff --git a/alor-rs-main/strategy-runtime/src/lib.rs b/alor-rs-main/strategy-runtime/src/lib.rs
+index 150cd3e9a1c7dc62a1ff01e679531d989887e0b4..c40817da85d98b064cdd2726b0cd008e2c5761a1 100644
+--- a/alor-rs-main/strategy-runtime/src/lib.rs
++++ b/alor-rs-main/strategy-runtime/src/lib.rs
+@@ -314,6 +314,7 @@ pub enum StrategySpecificConfig {
+     HybridIntraday(HybridIntradayStrategySettings),
+     AlorUsdrubfHybrid(AlorUsdrubfHybridSettings),
+     RiAuthor4142(RiAuthor4142Settings),
++    UsdrubfH4w4Shadow(strategies::usdrubf_h4w4_shadow::Settings),
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+@@ -522,6 +523,7 @@ impl StrategySpecificConfig {
+                 Self::AlorUsdrubfHybrid(AlorUsdrubfHybridSettings::default())
+             }
+             StrategyKind::RiAuthor4142 => Self::RiAuthor4142(RiAuthor4142Settings::default()),
++            StrategyKind::UsdrubfH4w4Shadow => Self::UsdrubfH4w4Shadow(Default::default()),
+         }
+     }
+ 
+@@ -535,6 +537,7 @@ impl StrategySpecificConfig {
+             StrategySpecificConfig::HybridIntraday(_) => StrategyKind::HybridIntraday,
+             StrategySpecificConfig::AlorUsdrubfHybrid(_) => StrategyKind::AlorUsdrubfHybrid,
+             StrategySpecificConfig::RiAuthor4142(_) => StrategyKind::RiAuthor4142,
++            StrategySpecificConfig::UsdrubfH4w4Shadow(_) => StrategyKind::UsdrubfH4w4Shadow,
+         }
+     }
+ }
+@@ -559,6 +562,7 @@ pub enum StrategyKind {
+     AlorUsdrubfHybrid,
+     #[serde(rename = "ri_author41_42")]
+     RiAuthor4142,
++    UsdrubfH4w4Shadow,
+ }
+ 
+ #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+@@ -776,6 +780,7 @@ impl StrategyKind {
+             StrategyKind::HybridIntraday => "hybrid_intraday",
+             StrategyKind::AlorUsdrubfHybrid => "alor_usdrubf_hybrid_v1",
+             StrategyKind::RiAuthor4142 => "ri_author41_42",
++            StrategyKind::UsdrubfH4w4Shadow => "usdrubf_h4w4_shadow",
+         }
+     }
+ }
+diff --git a/alor-rs-main/strategy-runtime/src/runtime.rs b/alor-rs-main/strategy-runtime/src/runtime.rs
+index e10c32e0f702b50cabbebe0a400c1ec309121e1f..64e81b9238402ab8c1ed870eeca468a4070eeaa5 100644
+--- a/alor-rs-main/strategy-runtime/src/runtime.rs
++++ b/alor-rs-main/strategy-runtime/src/runtime.rs
+@@ -33,10 +33,14 @@ use crate::strategy_registry::{StrategyCapabilities, StrategyRegistry};
+ use crate::trade_ledger::{OrderRecord, TradeLedger, TradeRecord};
+ use crate::{
+     BacktestConfig, PaperConfig, PaperExecutionMode, PaperOutput, RuntimeConfig,
+-    RuntimeHealthSnapshot, TradeMode,
++    RuntimeHealthSnapshot, StrategyKind, TradeMode,
+ };
+ 
+ const MAX_PENDING_LOOPS: usize = 10;
++
++#[cfg(test)]
++#[path = "runtime_b5_tests.rs"]
++mod b5_tests;
+ const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(2);
+ const BARS_STREAM_INFO_GRACE: Duration = Duration::from_secs(30);
+ const BARS_STREAM_WARN_GRACE: Duration = Duration::from_secs(120);
+@@ -454,6 +458,7 @@ impl StrategyRuntime {
+     }
+ 
+     pub async fn new(config: RuntimeConfig) -> Result<Self> {
++        crate::strategies::usdrubf_h4w4_shadow::validate_runtime(&config)?;
+         let transport = RedisRuntimeTransport::new(config.clone())?;
+         let registry = StrategyRegistry::builtin()?;
+         let descriptor = registry
+@@ -782,6 +787,15 @@ impl StrategyRuntime {
+     }
+ 
+     async fn bootstrap(&mut self) -> Result<()> {
++        if self.config.strategy.strategy_kind == StrategyKind::UsdrubfH4w4Shadow {
++            let bars = self.config.streams.bars.clone();
++            self.transport.ensure_group(&bars).await?;
++            self.load_runtime_state().await?;
++            // This group starts from 0; original Redis IDs preserve as-observed context cutoff.
++            return self
++                .recover_pending(&bars, MessageType::Bar, self.config.trim.bars)
++                .await;
++        }
+         self.prepare_artifacts()?;
+         self.transport
+             .ensure_groups(&[
+@@ -1349,6 +1363,18 @@ impl StrategyRuntime {
+         {
+             match serde_json::from_str::<RuntimeStateSnapshot>(&payload) {
+                 Ok(snapshot) => {
++                    if self.config.strategy.strategy_kind == StrategyKind::UsdrubfH4w4Shadow {
++                        anyhow::ensure!(
++                            snapshot.strategy_state.strategy_kind()
++                                == Some(StrategyKind::UsdrubfH4w4Shadow),
++                            "B5 snapshot strategy kind mismatch"
++                        );
++                        let state = snapshot.strategy_state.into_payload();
++                        self.strategy.restore_shadow_checkpoint(state.clone())?;
++                        self.state.strategy_state = state;
++                        self.state.last_processed_bar_ts = snapshot.last_processed_bar_ts;
++                        return Ok(());
++                    }
+                     if let Some(saved_kind) = snapshot.strategy_state.strategy_kind() {
+                         if saved_kind != self.config.strategy.strategy_kind {
+                             warn!(
+@@ -1378,6 +1404,9 @@ impl StrategyRuntime {
+                     self.log_runtime_state_dump();
+                 }
+                 Err(error) => {
++                    if self.config.strategy.strategy_kind == StrategyKind::UsdrubfH4w4Shadow {
++                        return Err(error.into());
++                    }
+                     warn!(?error, "failed to parse runtime state snapshot");
+                 }
+             }
+@@ -1405,6 +1434,9 @@ impl StrategyRuntime {
+             {
+                 Ok(reply) => reply,
+                 Err(error) => {
++                    if self.config.strategy.strategy_kind == StrategyKind::UsdrubfH4w4Shadow {
++                        return Err(error.into());
++                    }
+                     warn!(?error, stream, "pending autoclaim failed");
+                     break;
+                 }
+@@ -1460,6 +1492,12 @@ impl StrategyRuntime {
+ 
+     async fn poll_once(&mut self) -> Result<()> {
+         let streams = self.config.streams.clone();
++        if self.config.strategy.strategy_kind == StrategyKind::UsdrubfH4w4Shadow {
++            self.drain_stream(&streams.bars, MessageType::Bar, self.config.trim.bars, 100)
++                .await?;
++            self.log_metrics_if_due().await?;
++            return Ok(());
++        }
+         let trim_acks = self.config.trim.acks;
+         let trim_orders = self.config.trim.orders;
+         let trim_trades = self.config.trim.trades;
+@@ -2022,6 +2060,22 @@ impl StrategyRuntime {
+         message_id: String,
+         bar: crate::BarEvent,
+     ) -> Result<()> {
++        if self.config.strategy.strategy_kind == StrategyKind::UsdrubfH4w4Shadow {
++            // The checkpoint contains both state and the uniquely keyed economic journal.
++            // XACK is deliberately last, and a redelivered row cannot emit another entry.
++            if self.strategy.observe_shadow_bar(&bar, &message_id)? {
++                self.state.strategy_state = self.strategy.state().clone();
++                if !self.state.is_duplicate_bar(&bar.symbol, bar.close_time_utc) {
++                    self.state
++                        .update_last_bar_ts(&bar.symbol, bar.close_time_utc);
++                }
++                self.persist_state(None).await?;
++            }
++            self.metrics.bars_last_seen_close_time_utc = Some(bar.close_time_utc);
++            self.transport.xack(&stream, &message_id).await?;
++            self.metrics.bars_acked_total = self.metrics.bars_acked_total.saturating_add(1);
++            return Ok(());
++        }
+         if self.state.is_duplicate_bar(&bar.symbol, bar.close_time_utc) {
+             self.transport.xack(&stream, &message_id).await?;
+             self.metrics.bars_acked_total = self.metrics.bars_acked_total.saturating_add(1);
+diff --git a/alor-rs-main/strategy-runtime/src/runtime_b5_tests.rs b/alor-rs-main/strategy-runtime/src/runtime_b5_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..efb5eb7f30c82ccd2984476c55b536b92469aef4
+--- /dev/null
++++ b/alor-rs-main/strategy-runtime/src/runtime_b5_tests.rs
+@@ -0,0 +1,286 @@
++use super::*;
++use serde_json::Value;
++use std::process::{Child, Command, Stdio};
++
++const BARS: &str = "bt.md.bars.usdrubf.10m";
++const POLICIES: [&str; 2] = ["weekday_only", "weekend_context_no_trades"];
++
++fn config(policy: &str) -> RuntimeConfig {
++    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
++        "../configs/examples/runtime.b5.usdrubf.{policy}.fixture.toml"
++    ));
++    crate::config::load_runtime_config(path, false)
++        .unwrap()
++        .config
++}
++
++#[test]
++fn b5_config_forbids_execution_and_cross_binding() {
++    use crate::strategies::usdrubf_h4w4_shadow::validate_runtime;
++    let weekday = config(POLICIES[0]);
++    let weekend = config(POLICIES[1]);
++    assert_eq!(weekday.streams.bars, weekend.streams.bars);
++    assert_ne!(weekday.consumer_group, weekend.consumer_group);
++    assert_ne!(weekday.streams.runtime_state, weekend.streams.runtime_state);
++
++    let mut invalid = weekday.clone();
++    invalid.allow_live_orders = true;
++    assert!(validate_runtime(&invalid).is_err());
++    invalid = weekday.clone();
++    invalid.allow_paper_orders = true;
++    assert!(validate_runtime(&invalid).is_err());
++    invalid = weekday.clone();
++    invalid.streams.runtime_state = weekend.streams.runtime_state;
++    assert!(validate_runtime(&invalid).is_err());
++    invalid = weekday;
++    invalid.consumer_group = weekend.consumer_group;
++    assert!(validate_runtime(&invalid).is_err());
++}
++
++struct TestRedis(Child);
++
++impl Drop for TestRedis {
++    fn drop(&mut self) {
++        let _ = self.0.kill();
++        let _ = self.0.wait();
++    }
++}
++
++#[tokio::test]
++#[ignore = "requires redis-server 7+ on PATH; starts only an isolated local Unix socket"]
++async fn b5_redis_persist_before_xack_and_policy_isolation() {
++    let dir = tempfile::tempdir().unwrap();
++    let socket = dir.path().join("b5.sock");
++    let _redis = TestRedis(
++        Command::new("redis-server")
++            .args([
++                "--port",
++                "0",
++                "--save",
++                "",
++                "--appendonly",
++                "yes",
++                "--appendfsync",
++                "always",
++                "--unixsocketperm",
++                "600",
++                "--dir",
++            ])
++            .arg(dir.path())
++            .arg("--unixsocket")
++            .arg(&socket)
++            .stdout(Stdio::null())
++            .stderr(Stdio::null())
++            .spawn()
++            .unwrap(),
++    );
++    let url = format!("redis+unix://{}", socket.display());
++    let client = redis::Client::open(url.as_str()).unwrap();
++    let mut owner = {
++        let mut connection = None;
++        for _ in 0..50 {
++            if let Ok(conn) = client.get_multiplexed_async_connection().await {
++                connection = Some(conn);
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++        connection.expect("isolated Redis unavailable")
++    };
++
++    let mut runtimes = Vec::new();
++    for (i, policy) in POLICIES.iter().enumerate() {
++        let mut cfg = config(policy);
++        let user = format!("b5local{i}");
++        let password = "isolated_test_only";
++        let _: String = redis::cmd("ACL")
++            .arg("SETUSER")
++            .arg(&user)
++            .arg("on")
++            .arg(format!(">{password}"))
++            .arg(format!("~{BARS}"))
++            .arg(format!("~{}", cfg.streams.runtime_state))
++            .arg("+xgroup|create")
++            .arg("+xreadgroup")
++            .arg("+xautoclaim")
++            .arg("+xack")
++            .arg("+xrevrange")
++            .arg(format!("(+xadd ~{})", cfg.streams.runtime_state))
++            .query_async(&mut owner)
++            .await
++            .unwrap();
++        cfg.redis_url = format!("{url}?user={user}&pass={password}");
++        let restricted = redis::Client::open(cfg.redis_url.as_str()).unwrap();
++        let mut restricted = restricted.get_multiplexed_async_connection().await.unwrap();
++        for key in [BARS, cfg.streams.commands.as_str(), "cmd.orders.production"] {
++            let result: redis::RedisResult<String> = redis::cmd("XADD")
++                .arg(key)
++                .arg("*")
++                .arg("payload")
++                .arg("negative_local_acl_probe")
++                .query_async(&mut restricted)
++                .await;
++            let err = result.unwrap_err();
++            assert_eq!(err.code(), Some("NOPERM"), "{err}");
++        }
++        let mut runtime = StrategyRuntime::new(cfg).await.unwrap();
++        runtime.bootstrap().await.unwrap();
++        runtimes.push(runtime);
++    }
++
++    let mut terminal = None;
++    for (date, anchor) in [
++        ("2026-12-10", 79.0),
++        ("2026-12-11", 80.0),
++        ("2026-12-14", 80.0),
++    ] {
++        let start =
++            chrono::NaiveDateTime::parse_from_str(&format!("{date} 04:00:00"), "%Y-%m-%d %H:%M:%S")
++                .unwrap();
++        for index in 0..101 {
++            let ts = start.and_utc().timestamp() + 600 * index;
++            let current = date == "2026-12-14";
++            let price = if current && index >= 24 { 81.1 } else { anchor };
++            let bar = BarEvent {
++                symbol: "USDRUBF".into(),
++                close_time_utc: ts,
++                close: price,
++                o: price,
++                h: if current { price } else { anchor + 1.0 },
++                l: if current { price } else { anchor - 1.0 },
++                v: 10.0,
++                origin: if current {
++                    DataOrigin::Live
++                } else {
++                    DataOrigin::History
++                },
++            };
++            let id = format!("{}-0", ts * 1000 + 610_000);
++            if current && index == 100 {
++                terminal = Some((id, bar));
++                break;
++            }
++            let payload =
++                serde_json::to_string(&Envelope::new(ts + 610, "local", MessageType::Bar, &bar))
++                    .unwrap();
++            let _: String = redis::cmd("XADD")
++                .arg(BARS)
++                .arg(id)
++                .arg("payload")
++                .arg(payload)
++                .query_async(&mut owner)
++                .await
++                .unwrap();
++        }
++    }
++    for runtime in &mut runtimes {
++        for _ in 0..4 {
++            runtime.poll_once().await.unwrap();
++        }
++    }
++    let (terminal_id, terminal_bar) = terminal.unwrap();
++    let payload = serde_json::to_string(&Envelope::new(
++        terminal_bar.close_time_utc + 610,
++        "local",
++        MessageType::Bar,
++        &terminal_bar,
++    ))
++    .unwrap();
++    let _: String = redis::cmd("XADD")
++        .arg(BARS)
++        .arg(&terminal_id)
++        .arg("payload")
++        .arg(payload)
++        .query_async(&mut owner)
++        .await
++        .unwrap();
++
++    let mut interrupted = runtimes.remove(0);
++    // Stage the exact observably interrupted point using the real PEL and state stream.
++    let reply = interrupted.transport.read_group(BARS, 1).await.unwrap();
++    assert_eq!(
++        interrupted.transport.parse_read_group_entries(BARS, reply)[0].id,
++        terminal_id
++    );
++    assert!(interrupted
++        .strategy
++        .observe_shadow_bar(&terminal_bar, &terminal_id)
++        .unwrap());
++    interrupted.state.strategy_state = interrupted.strategy.state().clone();
++    interrupted.persist_state(None).await.unwrap();
++    let cfg = interrupted.config.clone();
++    let pending = |value: redis::Value| -> i64 {
++        match value {
++            redis::Value::Bulk(values) => redis::from_redis_value(&values[0]).unwrap(),
++            _ => panic!("unexpected XPENDING response"),
++        }
++    };
++    let pel: redis::Value = redis::cmd("XPENDING")
++        .arg(BARS)
++        .arg(&cfg.consumer_group)
++        .query_async(&mut owner)
++        .await
++        .unwrap();
++    assert_eq!(pending(pel), 1);
++    let before = interrupted
++        .transport
++        .xrevrange_last_n_fields(&cfg.streams.runtime_state, 1)
++        .await
++        .unwrap();
++    drop(interrupted);
++
++    let mut resumed = StrategyRuntime::new(cfg.clone()).await.unwrap();
++    resumed.bootstrap().await.unwrap();
++    let after = resumed
++        .transport
++        .xrevrange_last_n_fields(&cfg.streams.runtime_state, 1)
++        .await
++        .unwrap();
++    assert_eq!(
++        before[0].id, after[0].id,
++        "redelivery wrote a second snapshot/economic record"
++    );
++    assert_eq!(before[0].fields, after[0].fields);
++    let pel: redis::Value = redis::cmd("XPENDING")
++        .arg(BARS)
++        .arg(&cfg.consumer_group)
++        .query_async(&mut owner)
++        .await
++        .unwrap();
++    assert_eq!(pending(pel), 0);
++
++    let other = &mut runtimes[0];
++    let other_pre = other
++        .transport
++        .xrevrange_last(&other.config.streams.runtime_state)
++        .await
++        .unwrap()
++        .unwrap();
++    assert!(!other_pre.contains("bo_eod_exit"));
++    other.poll_once().await.unwrap();
++    for runtime in [&resumed, &*other] {
++        let row: Value = serde_json::from_str(
++            &runtime
++                .transport
++                .xrevrange_last(&runtime.config.streams.runtime_state)
++                .await
++                .unwrap()
++                .unwrap(),
++        )
++        .unwrap();
++        let journal =
++            &row["strategy_state"]["payload"]["UsdrubfH4w4Shadow"]["checkpoint"]["journal"];
++        assert_eq!(journal.as_object().unwrap().len(), 1);
++        assert_eq!(
++            journal["2026-12-14"]["model_reaction"]["trades"][0]["exit_reason"],
++            "bo_eod_exit"
++        );
++        assert_eq!(journal["2026-12-14"]["paper_execution"], Value::Null);
++        let commands: usize = redis::cmd("XLEN")
++            .arg(&runtime.config.streams.commands)
++            .query_async(&mut owner)
++            .await
++            .unwrap();
++        assert_eq!(commands, 0);
++    }
++}
+diff --git a/alor-rs-main/strategy-runtime/src/state.rs b/alor-rs-main/strategy-runtime/src/state.rs
+index 3eaacd4a7b662f270aeec0915a03657f33ca59a8..1c495c6b1337a8931bdd8a9aea878b2ade7b0a6f 100644
+--- a/alor-rs-main/strategy-runtime/src/state.rs
++++ b/alor-rs-main/strategy-runtime/src/state.rs
+@@ -110,6 +110,9 @@ fn default_ri_author4142_phase() -> String {
+ pub enum StrategyState {
+     #[default]
+     Idle,
++    UsdrubfH4w4Shadow {
++        checkpoint: serde_json::Value,
++    },
+     Placed {
+         place_request_id: Uuid,
+         order_id: Option<i64>,
+diff --git a/alor-rs-main/strategy-runtime/src/strategies.rs b/alor-rs-main/strategy-runtime/src/strategies.rs
+index c00d24369ac31e46f4effe00e4ed653fd3f33ef6..35561d2ea03fa6c2055cc5fa1abc5b1916360d64 100644
+--- a/alor-rs-main/strategy-runtime/src/strategies.rs
++++ b/alor-rs-main/strategy-runtime/src/strategies.rs
+@@ -7,5 +7,6 @@ pub mod mock_live_probe;
+ pub mod moex_author41_42;
+ pub mod ri_author41_42_live;
+ pub mod toy_session_timing;
++pub mod usdrubf_h4w4_shadow;
+ 
+ pub mod session_gap_standalone;
+diff --git a/alor-rs-main/strategy-runtime/src/strategies/limit_cancel.rs b/alor-rs-main/strategy-runtime/src/strategies/limit_cancel.rs
+index 7b1ad14581a9facfbcdafacf2f2f440e72aae32e..0de33d76943fbedd262f4a685e040528943515a3 100644
+--- a/alor-rs-main/strategy-runtime/src/strategies/limit_cancel.rs
++++ b/alor-rs-main/strategy-runtime/src/strategies/limit_cancel.rs
+@@ -149,7 +149,8 @@ impl Strategy for LimitCancelStrategy {
+                 *last_bar_ts = Some(bar.close_time_utc);
+                 None
+             }
+-            StrategyState::HybridIntradayRuntime { .. } => None,
++            StrategyState::HybridIntradayRuntime { .. }
++            | StrategyState::UsdrubfH4w4Shadow { .. } => None,
+             StrategyState::Done { last_bar_ts } => {
+                 *last_bar_ts = bar.close_time_utc;
+                 None
+diff --git a/alor-rs-main/strategy-runtime/src/strategies/usdrubf_h4w4_shadow.rs b/alor-rs-main/strategy-runtime/src/strategies/usdrubf_h4w4_shadow.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c68eea2017b83518f4e25b74a3d7233d27497173
+--- /dev/null
++++ b/alor-rs-main/strategy-runtime/src/strategies/usdrubf_h4w4_shadow.rs
+@@ -0,0 +1,546 @@
++//! Candidate-only binding. The vendored numerical kernel is the byte-identical frozen reference.
++#[allow(dead_code)]
++#[path = "../bin/usdrubf_shadow_replay/model.rs"]
++mod model;
++
++use std::collections::{BTreeMap, BTreeSet};
++
++use anyhow::{ensure, Context, Result};
++use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, Utc};
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++
++use crate::state::StrategyState;
++use crate::{
++    BarEvent, DataOrigin, Intent, OrderEvent, PaperExecutionMode, PositionEvent, RuntimeConfig,
++    Strategy, StrategyConfig, StrategyCtx, StrategyKind, StrategySpecificConfig, TradeMode,
++};
++
++const MODEL_ID: &str = "usdrubf_previous_day07_h4_w4_shadow_v1";
++const MODEL_PIN: &str = "cdd9b106b5a2602249921b5f663ff673a4807fb855c8b63ff2f7effdd13f1728";
++const CHECKPOINT_VERSION: u8 = 1;
++const CONTEXT_DAYS: i64 = 21;
++const JOURNAL_SESSIONS: usize = 64;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Policy {
++    #[default]
++    WeekdayOnly,
++    WeekendContextNoTrades,
++}
++
++impl Policy {
++    fn name(self) -> &'static str {
++        match self {
++            Self::WeekdayOnly => "weekday_only",
++            Self::WeekendContextNoTrades => "weekend_context_no_trades",
++        }
++    }
++
++    fn namespace(self) -> String {
++        format!("b5.usdrubf.h4w4.{}", self.name())
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Settings {
++    pub policy: Policy,
++    pub first_model_session: Option<NaiveDate>,
++    pub dsvd_dates: BTreeSet<NaiveDate>,
++    pub excluded_dates: BTreeSet<NaiveDate>,
++}
++
++impl Settings {
++    fn validate(&self) -> Result<()> {
++        let first = self
++            .first_model_session
++            .context("B5 requires first_model_session")?;
++        ensure!(
++            self.is_regular(first),
++            "B5 first_model_session is not regular"
++        );
++        ensure!(
++            self.dsvd_dates
++                .iter()
++                .all(|d| !weekday(*d) && !self.excluded_dates.contains(d)),
++            "B5 DSVD dates must be explicit, non-excluded weekend dates"
++        );
++        Ok(())
++    }
++
++    fn is_regular(&self, date: NaiveDate) -> bool {
++        weekday(date) && !self.excluded_dates.contains(&date)
++    }
++}
++
++fn weekday(date: NaiveDate) -> bool {
++    date.weekday().num_days_from_monday() < 5
++}
++
++fn settings(config: &StrategyConfig) -> Result<&Settings> {
++    match config.specific() {
++        StrategySpecificConfig::UsdrubfH4w4Shadow(settings) => Ok(settings),
++        _ => anyhow::bail!("missing B5 strategy settings"),
++    }
++}
++
++pub(crate) fn validate_runtime(config: &RuntimeConfig) -> Result<()> {
++    if config.strategy.strategy_kind != StrategyKind::UsdrubfH4w4Shadow {
++        return Ok(());
++    }
++    let binding = settings(&config.strategy)?;
++    binding.validate()?;
++    let ns = binding.policy.namespace();
++    ensure!(
++        config.trade_mode == TradeMode::Paper
++            && !config.allow_live_orders
++            && !config.allow_paper_orders
++            && !config.paper.enabled
++            && config.paper.execution_mode == PaperExecutionMode::LiveOnly
++            && !config.backtest.enabled
++            && !config.replay.enabled
++            && !config.reset_state_on_start,
++        "B5 is observed-only: live/paper execution, replay and state reset must be disabled"
++    );
++    ensure!(
++        config.strategy.symbol == "USDRUBF"
++            && config.strategy.qty == 1.0
++            && config.strategy.timezone_offset_hours == 3
++            && config.streams.bars == "bt.md.bars.usdrubf.10m",
++        "B5 requires the shared Baseline-T USDRUBF M10 source, one model contract and MSK"
++    );
++    ensure!(
++        config.strategy.strategy_id == ns
++            && config.consumer_group == format!("{ns}.reader")
++            && config.consumer_name == format!("{ns}.worker")
++            && config.streams.runtime_state == format!("{ns}.state")
++            && config.streams.dlq_prefix == format!("{ns}.dlq")
++            && config.streams.commands == format!("{ns}.unused.commands")
++            && config.streams.snapshots.is_none()
++            && config.streams.health.is_none()
++            && (1..=64).contains(&config.trim.runtime_state)
++            && config.read.claim_idle_ms == 0
++            && config.read.claim_batch >= 100,
++        "B5 requires separate policy namespaces and immediate PEL recovery by one worker"
++    );
++    Ok(())
++}
++
++pub(crate) fn create(config: &StrategyConfig) -> Result<Box<dyn Strategy + Send + Sync>> {
++    let binding = settings(config)?.clone();
++    binding.validate()?;
++    Ok(Box::new(Shadow::new(binding)))
++}
++
++fn frozen_config() -> model::Config {
++    model::Config {
++        model_id: MODEL_ID.into(),
++        family: model::Family::PreviousDay,
++        context_hour: 7,
++        clock_hour: 7,
++        mr_horizon: 4,
++        bo_wait: 4,
++        mr_start_delay: 0,
++    }
++}
++
++fn local_utc(ts: i64) -> Option<NaiveDateTime> {
++    Some(
++        DateTime::<Utc>::from_timestamp(ts, 0)?
++            .with_timezone(&msk())
++            .naive_local(),
++    )
++}
++
++fn msk() -> FixedOffset {
++    FixedOffset::east_opt(3 * 3600).unwrap()
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++struct Input {
++    label: NaiveDateTime,
++    // Bits preserve the exact engine input across serde JSON checkpoint round trips.
++    ohlcv: [u64; 5],
++    origin: DataOrigin,
++    redis_id: (i64, u64),
++}
++
++impl Input {
++    fn bar(&self) -> model::Bar {
++        let [open, high, low, close, volume] = self.ohlcv.map(f64::from_bits);
++        model::Bar {
++            ts_local: self.label,
++            open,
++            high,
++            low,
++            close,
++            volume,
++        }
++    }
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++struct Day {
++    date: NaiveDate,
++    // Labels and exact inputs selected at Freeze, ordered previous / previous2.
++    anchors: Vec<Vec<Input>>,
++    prefix: Vec<Input>,
++    reason: Option<String>,
++}
++
++fn metrics(rows: &[Input]) -> model::Metrics {
++    let first = rows.first().unwrap().bar();
++    let last = rows.last().unwrap().bar();
++    model::Metrics {
++        first: first.ts_local,
++        last: last.ts_local,
++        open: first.open,
++        high: rows.iter().map(|b| b.bar().high).fold(first.high, f64::max),
++        low: rows.iter().map(|b| b.bar().low).fold(first.low, f64::min),
++        close: last.close,
++        count: rows.len(),
++        // Previous-day reads only anchor OHLC and closing C, never previous VWAP.
++        numerator: Default::default(),
++        volume: Default::default(),
++    }
++}
++
++impl Day {
++    fn initialize(&self) -> Result<Option<model::Engine>> {
++        match self.anchors.as_slice() {
++            [prev, prev2] if !prev.is_empty() && !prev2.is_empty() => {
++                let mut engine = model::Engine::new(frozen_config());
++                engine.start_frozen(metrics(prev), metrics(prev2))?;
++                Ok(Some(engine))
++            }
++            _ if self.prefix.is_empty() && self.reason.is_some() => Ok(None),
++            _ => anyhow::bail!("invalid B5 frozen anchors"),
++        }
++    }
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++struct Checkpoint {
++    version: u8,
++    model_sha256: String,
++    binding: Settings,
++    last_row: (i64, u64),
++    history: BTreeMap<NaiveDate, BTreeMap<NaiveDateTime, Input>>,
++    active: Option<Day>,
++    journal: BTreeMap<NaiveDate, Value>,
++    revisions: BTreeMap<NaiveDateTime, Revision>,
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++struct Revision {
++    count: u64,
++    canonical_redis_id: (i64, u64),
++    last_observed: Input,
++}
++
++impl Checkpoint {
++    fn select(&self, date: NaiveDate) -> Vec<Vec<Input>> {
++        let cutoff = date
++            .and_time(model::time(7, 0))
++            .and_local_timezone(msk())
++            .single()
++            .unwrap()
++            .timestamp_millis();
++        self.history
++            .range(..date)
++            .rev()
++            .filter_map(|(prior, by_label)| {
++                let rows: Vec<_> = by_label
++                    .values()
++                    .filter(|b| b.redis_id.0 < cutoff)
++                    .cloned()
++                    .collect();
++                let (first, last) = (rows.first()?.label.time(), rows.last()?.label.time());
++                let qualifies = if self.binding.is_regular(*prior) {
++                    let bars: Vec<_> = rows.iter().map(Input::bar).collect();
++                    model::validate_sessions(&bars, &frozen_config()).is_ok()
++                } else {
++                    self.binding.policy == Policy::WeekendContextNoTrades
++                        && self.binding.dsvd_dates.contains(prior)
++                        && rows.len() >= 44
++                        && first <= model::time(10, 0)
++                        && last == model::time(18, 50)
++                };
++                qualifies.then_some(rows)
++            })
++            .take(2)
++            .collect()
++    }
++}
++
++struct Shadow {
++    checkpoint: Checkpoint,
++    engine: Option<model::Engine>,
++    state: StrategyState,
++}
++
++impl Shadow {
++    fn new(binding: Settings) -> Self {
++        Self {
++            checkpoint: Checkpoint {
++                version: CHECKPOINT_VERSION,
++                model_sha256: MODEL_PIN.into(),
++                binding,
++                last_row: (0, 0),
++                history: BTreeMap::new(),
++                active: None,
++                journal: BTreeMap::new(),
++                revisions: BTreeMap::new(),
++            },
++            engine: None,
++            state: StrategyState::Idle,
++        }
++    }
++
++    fn restore(&mut self, state: StrategyState) -> Result<()> {
++        let StrategyState::UsdrubfH4w4Shadow { checkpoint } = &state else {
++            anyhow::bail!("not a B5 checkpoint");
++        };
++        let restored: Checkpoint = serde_json::from_value(checkpoint.clone())?;
++        ensure!(
++            restored.version == CHECKPOINT_VERSION
++                && restored.model_sha256 == MODEL_PIN
++                && restored.binding == self.checkpoint.binding,
++            "B5 checkpoint policy, calendar or model pin mismatch"
++        );
++        let mut engine = None;
++        if let Some(day) = &restored.active {
++            engine = day.initialize()?;
++            if let Some(engine) = &mut engine {
++                for input in &day.prefix {
++                    engine.step_frozen(&input.bar())?;
++                }
++            }
++        }
++        self.checkpoint = restored;
++        self.engine = engine;
++        self.state = state;
++        Ok(())
++    }
++
++    fn save(&mut self) -> Result<bool> {
++        self.state = StrategyState::UsdrubfH4w4Shadow {
++            checkpoint: serde_json::to_value(&self.checkpoint)?,
++        };
++        Ok(true)
++    }
++
++    fn finish(&mut self, default_reason: Option<&str>) {
++        let Some(day) = self.checkpoint.active.take() else {
++            return;
++        };
++        let engine = self.engine.take();
++        let reason = day.reason.as_deref().or(default_reason);
++        let event_labels: BTreeSet<_> = engine
++            .iter()
++            .flat_map(|engine| {
++                engine
++                    .events
++                    .iter()
++                    .flat_map(|event| [event.ts, event.signal_ts])
++            })
++            .collect();
++        let id = format!("{}/{}", self.checkpoint.binding.policy.name(), day.date);
++        self.checkpoint.journal.insert(day.date, json!({
++            "journal_id": id,
++            "eligible_for_price_comparison": reason.is_none(),
++            "reason": reason,
++            "context": day.anchors.iter().map(|a| json!({
++                "ohlc": metrics(a),
++                "source_labels": a.iter().map(|b| b.label).collect::<Vec<_>>(),
++            })).collect::<Vec<_>>(),
++            "observed_m10": day.prefix.len(),
++            "model_reaction": engine.as_ref().map(|engine| json!({
++                "price_basis": "strict_next_m10_open_reference_not_execution",
++                "position": engine.position,
++                "pending": engine.pending,
++                "events": engine.events,
++                "trades": engine.trades,
++                "gross_rub": engine.trades.iter().map(|t| t.gross_rub).sum::<f64>(),
++                "fees_rub": engine.trades.iter().map(|t| t.fees_rub).sum::<f64>(),
++                "net_rub": engine.trades.iter().map(|t| t.net_rub).sum::<f64>(),
++                "action_inputs": day.prefix.iter().filter(|b| event_labels.contains(&b.label)).map(|b| json!({
++                    "label": b.label, "source_redis_id": b.redis_id, "origin": b.origin,
++                })).collect::<Vec<_>>(),
++            })),
++            "paper_execution": null,
++        }));
++        while self.checkpoint.journal.len() > JOURNAL_SESSIONS {
++            self.checkpoint.journal.pop_first();
++        }
++    }
++
++    fn ingest(&mut self, bar: &BarEvent, id: (i64, u64)) -> Result<bool> {
++        if self.advance(bar, id)? {
++            return self.save();
++        }
++        Ok(false)
++    }
++
++    fn advance(&mut self, bar: &BarEvent, id: (i64, u64)) -> Result<bool> {
++        if id <= self.checkpoint.last_row || bar.symbol != "USDRUBF" {
++            return Ok(false);
++        }
++        let Some(label) = local_utc(bar.close_time_utc) else {
++            return Ok(false);
++        };
++        let date = label.date();
++        let bind = &self.checkpoint.binding;
++        let regular = bind.is_regular(date)
++            && label.time() >= model::time(model::opening(date, 7), 0)
++            && label.time() <= model::time(23, 40);
++        let dsvd = bind.dsvd_dates.contains(&date)
++            && label.time() >= model::time(9, 50)
++            && label.time() <= model::time(18, 50);
++        let input = Input {
++            label,
++            ohlcv: [bar.o, bar.h, bar.l, bar.close, bar.v].map(f64::to_bits),
++            origin: bar.origin.clone(),
++            redis_id: id,
++        };
++        if !(regular || dsvd)
++            || bar.origin == DataOrigin::Replay
++            || model::validate_raw(&[input.bar()]).is_err()
++            || bar.v < 0.0
++            || bar.close_time_utc.saturating_add(600).saturating_mul(1000) > id.0
++        {
++            return Ok(false);
++        }
++        let available_date = local_utc(id.0 / 1000)
++            .context("invalid B5 append clock")?
++            .date();
++        let cutoff = available_date
++            .checked_sub_signed(Duration::days(CONTEXT_DAYS))
++            .context("B5 append clock outside supported range")?;
++        if date < cutoff {
++            return Ok(false);
++        }
++        self.checkpoint.last_row = id;
++        if self
++            .checkpoint
++            .active
++            .as_ref()
++            .is_some_and(|day| day.date < date)
++        {
++            self.finish(Some("missing_regular_terminal"));
++        }
++        if dsvd && self.checkpoint.binding.policy == Policy::WeekdayOnly {
++            return Ok(true);
++        }
++        self.checkpoint.history.retain(|d, _| *d >= cutoff);
++        self.checkpoint
++            .revisions
++            .retain(|label, _| label.date() >= cutoff);
++        let rows = self.checkpoint.history.entry(date).or_default();
++        if let Some(previous) = rows.get(&label) {
++            if previous.ohlcv != input.ohlcv {
++                let count = self
++                    .checkpoint
++                    .revisions
++                    .get(&label)
++                    .map_or(1, |r| r.count + 1);
++                self.checkpoint.revisions.insert(
++                    label,
++                    Revision {
++                        count,
++                        canonical_redis_id: previous.redis_id,
++                        last_observed: input,
++                    },
++                );
++            }
++            return Ok(true);
++        }
++        rows.insert(label, input.clone());
++
++        if !regular
++            || bar.origin == DataOrigin::History
++            || Some(date) < self.checkpoint.binding.first_model_session
++            || available_date != date
++            || self.checkpoint.journal.contains_key(&date)
++            || self
++                .checkpoint
++                .active
++                .as_ref()
++                .is_some_and(|day| day.date > date)
++        {
++            return Ok(true);
++        }
++
++        if self.checkpoint.active.is_none() {
++            let anchors = self.checkpoint.select(date);
++            let reason = (anchors.len() < 2).then(|| "insufficient_context_at_cutoff".to_owned());
++            let day = Day {
++                date,
++                anchors,
++                prefix: Vec::new(),
++                reason,
++            };
++            self.engine = day.initialize()?;
++            self.checkpoint.active = Some(day);
++        }
++        let day = self.checkpoint.active.as_mut().unwrap();
++        if day.reason.is_none() {
++            let expected = day.prefix.last().map_or_else(
++                || date.and_time(model::time(model::opening(date, 7), 0)),
++                |b| b.label + Duration::minutes(10),
++            );
++            if label != expected {
++                day.reason = Some(format!("missing_consecutive_m10:{expected}"));
++            } else {
++                // Commit only a successful numerical step; a failed step cannot leave a partial fill.
++                let mut candidate = self.engine.as_ref().unwrap().clone();
++                match candidate.step_frozen(&input.bar()) {
++                    Ok(()) => {
++                        day.prefix.push(input);
++                        self.engine = Some(candidate);
++                    }
++                    Err(error) => day.reason = Some(format!("numerical_step:{error}")),
++                }
++            }
++        }
++        if label.time() == model::time(23, 40) {
++            self.finish(None);
++        }
++        Ok(true)
++    }
++}
++
++#[cfg(test)]
++mod tests;
++
++impl Strategy for Shadow {
++    fn on_bar(&mut self, _: &StrategyCtx, _: &BarEvent) -> Vec<Intent> {
++        Vec::new()
++    }
++    fn on_ack(&mut self, _: &StrategyCtx, _: &alor_protocol::CommandAck) -> Vec<Intent> {
++        Vec::new()
++    }
++    fn on_order(&mut self, _: &StrategyCtx, _: &OrderEvent) -> Vec<Intent> {
++        Vec::new()
++    }
++    fn on_position(&mut self, _: &StrategyCtx, _: &PositionEvent) -> Vec<Intent> {
++        Vec::new()
++    }
++    fn state(&self) -> &StrategyState {
++        &self.state
++    }
++    fn set_state(&mut self, _: StrategyState) {}
++
++    fn observe_shadow_bar(&mut self, bar: &BarEvent, redis_id: &str) -> Result<bool> {
++        let (ms, sequence) = redis_id
++            .split_once('-')
++            .context("invalid B5 Redis row identity")?;
++        self.ingest(bar, (ms.parse()?, sequence.parse()?))
++    }
++
++    fn restore_shadow_checkpoint(&mut self, state: StrategyState) -> Result<()> {
++        self.restore(state)
++    }
++}
+diff --git a/alor-rs-main/strategy-runtime/src/strategies/usdrubf_h4w4_shadow/tests.rs b/alor-rs-main/strategy-runtime/src/strategies/usdrubf_h4w4_shadow/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf4ef870c2265f51913b8e9b593cb2e12e115dab
+--- /dev/null
++++ b/alor-rs-main/strategy-runtime/src/strategies/usdrubf_h4w4_shadow/tests.rs
+@@ -0,0 +1,521 @@
++use super::*;
++use std::path::Path;
++
++fn date(s: &str) -> NaiveDate {
++    s.parse().unwrap()
++}
++
++fn label(d: &str, h: u32, m: u32) -> NaiveDateTime {
++    date(d).and_time(model::time(h, m))
++}
++
++fn regular(d: &str, i: u32) -> NaiveDateTime {
++    label(d, model::opening(date(d), 7), 0) + Duration::minutes(i64::from(i) * 10)
++}
++
++pub(super) fn wire(ts: NaiveDateTime, prices: [f64; 4], origin: DataOrigin) -> BarEvent {
++    let [o, h, l, close] = prices;
++    BarEvent {
++        symbol: "USDRUBF".into(),
++        close_time_utc: ts.and_local_timezone(msk()).single().unwrap().timestamp(),
++        close,
++        o,
++        h,
++        l,
++        v: 10.0,
++        origin,
++    }
++}
++
++fn apply(s: &mut Shadow, ts: NaiveDateTime, px: f64) -> (BarEvent, (i64, u64)) {
++    let bar = wire(ts, [px; 4], DataOrigin::Live);
++    let id = (bar.close_time_utc * 1000 + 610_000, 0);
++    assert!(s.ingest(&bar, id).unwrap());
++    (bar, id)
++}
++
++fn binding(policy: Policy) -> Settings {
++    Settings {
++        policy,
++        first_model_session: Some(date("2026-12-14")),
++        dsvd_dates: BTreeSet::from([date("2026-12-12"), date("2026-12-13")]),
++        excluded_dates: BTreeSet::new(),
++    }
++}
++
++fn seed_day(s: &mut Shadow, d: &str, px: f64, n: u32) {
++    for i in 0..n {
++        let ts = regular(d, i);
++        let bar = wire(ts, [px, px + 1.0, px - 1.0, px], DataOrigin::History);
++        assert!(s
++            .ingest(&bar, (bar.close_time_utc * 1000 + 600_000, 0))
++            .unwrap());
++    }
++}
++
++fn seeded() -> Shadow {
++    let mut shadow = Shadow::new(binding(Policy::WeekdayOnly));
++    seed_day(&mut shadow, "2026-12-10", 79.0, 101);
++    seed_day(&mut shadow, "2026-12-11", 80.0, 101);
++    shadow
++}
++
++fn reload(s: &Shadow) -> Shadow {
++    let encoded = serde_json::to_string(s.state()).unwrap();
++    let mut out = Shadow::new(s.checkpoint.binding.clone());
++    out.restore(serde_json::from_str(&encoded).unwrap())
++        .unwrap();
++    out
++}
++
++#[test]
++fn b5_two_policies_ds_dv_44_of_55_optional_open_and_missing_edges() {
++    for (count, minute, drop_end, expected) in [
++        (43, 0, false, false),
++        (44, 0, false, true),
++        (44, 50, false, true),
++        (44, 10, false, false),
++        (44, 0, true, false),
++    ] {
++        for policy in [Policy::WeekdayOnly, Policy::WeekendContextNoTrades] {
++            let mut s = seeded();
++            s.checkpoint.binding.policy = policy;
++            let start = label("2026-12-13", if minute == 50 { 9 } else { 10 }, minute);
++            for i in 0..(count - 1) {
++                apply(&mut s, start + Duration::minutes(10 * i), 82.0);
++            }
++            apply(
++                &mut s,
++                label("2026-12-13", 18, if drop_end { 40 } else { 50 }),
++                82.0,
++            );
++            assert!(s.checkpoint.active.is_none());
++            assert!(s.checkpoint.journal.is_empty());
++            apply(&mut s, regular("2026-12-14", 0), 80.0);
++            let engine = s.engine.as_ref().unwrap();
++            let use_weekend = expected && policy == Policy::WeekendContextNoTrades;
++            assert_eq!(
++                engine.previous.as_ref().unwrap().close,
++                if use_weekend { 82.0 } else { 80.0 }
++            );
++            assert_eq!(
++                engine.previous2.as_ref().unwrap().close,
++                if use_weekend { 80.0 } else { 79.0 }
++            );
++        }
++    }
++}
++
++#[test]
++fn b5_cutoff_and_revision_preserve_earliest_observed_context_through_restart() {
++    for (minutes, expected) in [(419, 80.0), (420, 79.0), (421, 79.0)] {
++        let mut s = Shadow::new(binding(Policy::WeekdayOnly));
++        seed_day(&mut s, "2026-12-09", 78.0, 101);
++        seed_day(&mut s, "2026-12-10", 79.0, 101);
++        seed_day(&mut s, "2026-12-11", 80.0, 100);
++        let terminal = wire(
++            label("2026-12-11", 23, 40),
++            [80.0; 4],
++            DataOrigin::HistoryGap,
++        );
++        let append = wire(label("2026-12-14", 0, 0), [1.0; 4], DataOrigin::History);
++        let id = ((append.close_time_utc + minutes * 60) * 1000, 0);
++        assert!(s.ingest(&terminal, id).unwrap());
++        apply(&mut s, regular("2026-12-14", 0), 80.0);
++        let mut revised = terminal;
++        revised.close = 81.0;
++        revised.h = 81.0;
++        let last = s.checkpoint.last_row;
++        assert!(s.ingest(&revised, (last.0, last.1 + 1)).unwrap());
++        assert_eq!(s.checkpoint.revisions.len(), 1);
++        let s = reload(&s);
++        assert_eq!(s.engine.unwrap().previous.unwrap().close, expected);
++    }
++}
++
++#[test]
++fn b5_restart_with_entry_and_exit_or_missing_next_bar_never_fabricates_fill() {
++    let mut s = seeded();
++    let d = "2026-12-14";
++    let (b0, id0) = apply(&mut s, regular(d, 0), 80.04);
++    assert!(matches!(
++        s.engine.as_ref().unwrap().pending,
++        Some(model::Pending::Entry(_))
++    ));
++    let mut gap = reload(&s);
++    apply(&mut gap, regular(d, 2), 79.50);
++    apply(&mut gap, regular(d, 100), 79.50);
++    assert_eq!(
++        gap.checkpoint.journal[&date(d)]["eligible_for_price_comparison"],
++        false
++    );
++    assert_eq!(
++        gap.checkpoint.journal[&date(d)]["model_reaction"]["trades"],
++        json!([])
++    );
++
++    let mut s = reload(&s);
++    assert!(!s.ingest(&b0, id0).unwrap());
++    apply(&mut s, regular(d, 1), 80.04);
++    apply(&mut s, regular(d, 2), 79.50);
++    assert!(matches!(
++        s.engine.as_ref().unwrap().pending,
++        Some(model::Pending::Exit(_))
++    ));
++    let mut resumed = reload(&s);
++    let (bar, id) = apply(&mut resumed, regular(d, 3), 79.47);
++    apply(&mut s, regular(d, 3), 79.47);
++    assert_eq!(
++        serde_json::to_value(s.state()).unwrap(),
++        serde_json::to_value(resumed.state()).unwrap()
++    );
++    assert!(!resumed.ingest(&bar, id).unwrap());
++    assert_eq!(resumed.engine.as_ref().unwrap().trades.len(), 1);
++    assert_eq!(resumed.engine.as_ref().unwrap().trades[0].exit_price, 79.47);
++}
++
++#[test]
++fn b5_consecutive_same_day_recovery_keeps_provenance_without_replaying_revision() {
++    let mut shadow = seeded();
++    let d = "2026-12-14";
++    apply(&mut shadow, regular(d, 0), 80.04);
++    let gap = wire(regular(d, 1), [80.04; 4], DataOrigin::HistoryGap);
++    let early = gap.close_time_utc * 1000 + 599_000;
++    assert!(!shadow.ingest(&gap, (early, 0)).unwrap());
++    let available = (gap.close_time_utc * 1000 + 607_000, 0);
++    assert!(shadow.ingest(&gap, available).unwrap());
++    let engine = shadow.engine.as_ref().unwrap();
++    assert!(engine.position.is_some());
++    assert_eq!(engine.events.len(), 1);
++    let mut revised = gap;
++    revised.close = 79.0;
++    revised.l = 79.0;
++    assert!(shadow.ingest(&revised, (available.0, 1)).unwrap());
++    let mut restored = reload(&shadow);
++    assert_eq!(restored.engine.as_ref().unwrap().events.len(), 1);
++    let active = restored.checkpoint.active.as_ref().unwrap();
++    assert_eq!(active.prefix[1].origin, DataOrigin::HistoryGap);
++    assert_eq!(active.prefix[1].redis_id, available);
++    assert_eq!(active.prefix[1].bar().close, 80.04);
++    apply(&mut restored, regular(d, 2), 79.5);
++    assert!(matches!(
++        restored.engine.unwrap().pending,
++        Some(model::Pending::Exit(_))
++    ));
++}
++
++#[test]
++fn b5_terminal_exit_allowed_new_bo_entry_blocked_and_late_history_not_executable() {
++    let mut open = seeded();
++    let mut flat = seeded();
++    let d = "2026-12-14";
++    for i in 0..100 {
++        apply(&mut open, regular(d, i), if i < 24 { 80.0 } else { 81.1 });
++        apply(&mut flat, regular(d, i), if i < 98 { 80.0 } else { 81.1 });
++    }
++    assert!(matches!(
++        open.engine.as_ref().unwrap().pending,
++        Some(model::Pending::Exit(_))
++    ));
++    assert!(flat.engine.as_ref().unwrap().position.is_none());
++    let mut late = reload(&open);
++    let (terminal, id) = apply(&mut open, regular(d, 100), 81.2);
++    let record = &open.checkpoint.journal[&date(d)];
++    assert_eq!(
++        record["model_reaction"]["trades"][0]["exit_reason"],
++        "bo_eod_exit"
++    );
++    assert_eq!(record["model_reaction"]["trades"][0]["exit_price"], 81.2);
++    assert_eq!(record["paper_execution"], Value::Null);
++    let mut restored = reload(&open);
++    assert!(!restored.ingest(&terminal, id).unwrap());
++    assert_eq!(restored.checkpoint.journal.len(), 1);
++    apply(&mut flat, regular(d, 100), 81.2);
++    assert!(
++        flat.checkpoint.journal[&date(d)]["model_reaction"]["events"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .any(|e| e["role"] == "entry_suppressed_terminal")
++    );
++    apply(&mut late, regular("2026-12-15", 0), 81.0);
++    let new_id = late.checkpoint.last_row;
++    assert!(late.ingest(&terminal, (new_id.0, new_id.1 + 1)).unwrap());
++    assert_eq!(
++        late.checkpoint.journal[&date(d)]["reason"],
++        "missing_regular_terminal"
++    );
++    assert!(late.checkpoint.journal[&date(d)]["model_reaction"]["pending"]["Exit"].is_object());
++}
++
++fn normalized(s: &str) -> String {
++    s.replace('T', " ").to_ascii_lowercase()
++}
++
++fn assert_csv(path: &Path, observed: &[Value], ignored: &[&str]) {
++    let mut reader = csv::Reader::from_path(path).unwrap();
++    let fields = reader.headers().unwrap().clone();
++    let expected: Vec<_> = reader
++        .records()
++        .map(|r| r.unwrap())
++        .filter(|r| r.get(fields.iter().position(|f| f == "model_id").unwrap()) == Some(MODEL_ID))
++        .collect();
++    assert_eq!(observed.len(), expected.len(), "{}", path.display());
++    for (i, (actual, expected)) in observed.iter().zip(&expected).enumerate() {
++        for (f, e) in fields.iter().zip(expected) {
++            if ignored.contains(&f) {
++                continue;
++            }
++            let v = &actual[f];
++            if e.is_empty() {
++                assert!(v.is_null(), "row {i} {f}: {v} != null");
++            } else if let Ok(number) = e.parse::<f64>() {
++                assert!(
++                    (v.as_f64().unwrap() - number).abs() <= 1e-8,
++                    "row {i} {f}: {v} != {e}"
++                );
++            } else if let Some(b) = v.as_bool() {
++                assert_eq!(b.to_string(), e.to_ascii_lowercase(), "row {i} {f}");
++            } else {
++                assert_eq!(
++                    normalized(v.as_str().unwrap()),
++                    normalized(e),
++                    "row {i} {f}"
++                );
++            }
++        }
++    }
++}
++
++fn engine_state(engine: &model::Engine) -> Value {
++    let (mr, bo, scale, gate_return) = engine.features();
++    json!({
++        "features": [mr, bo, scale, Some(gate_return)],
++        "position": engine.position, "pending": engine.pending,
++        "used_long": engine.used_long, "used_short": engine.used_short,
++        "mr_scheduled": engine.mr_scheduled, "branch": engine.branch,
++    })
++}
++
++fn mixed_rust_state(path: &Path, bars: &[model::Bar]) -> BTreeMap<NaiveDateTime, Value> {
++    let mut by_day = BTreeMap::<_, Vec<_>>::new();
++    for b in bars {
++        let label = b.ts_local;
++        if frozen_config().eligible(b)
++            || (!weekday(label.date())
++                && (model::time(9, 50)..=model::time(18, 50)).contains(&label.time()))
++        {
++            by_day.entry(label.date()).or_default().push(*b);
++        }
++    }
++    let anchor = |day: &str| {
++        let rows: Vec<_> = by_day[&date(day)]
++            .iter()
++            .map(|b| Input {
++                label: b.ts_local,
++                ohlcv: [b.open, b.high, b.low, b.close, b.volume].map(f64::to_bits),
++                origin: DataOrigin::History,
++                redis_id: (0, 0), // The direct frozen kernel has no transport inputs.
++            })
++            .collect();
++        metrics(&rows)
++    };
++    let mut expected = BTreeMap::new();
++    let mut contexts = csv::Reader::from_path(path.join("expected_contexts.csv")).unwrap();
++    for context in contexts.records() {
++        let row = context.unwrap();
++        let mut engine = model::Engine::new(frozen_config());
++        engine
++            .start_frozen(anchor(&row[1]), anchor(&row[2]))
++            .unwrap();
++        for b in &by_day[&date(&row[0])] {
++            engine.step_frozen(b).unwrap();
++            expected.insert(b.ts_local, engine_state(&engine));
++        }
++    }
++    expected
++}
++
++#[test]
++#[ignore = "requires external frozen bundle; B5_FROZEN_BUNDLE points to its directory"]
++fn b5_frozen_reference_both_policies() {
++    use std::env;
++    let bundle = env::var("B5_FROZEN_BUNDLE").unwrap();
++    let bundle = Path::new(&bundle);
++    let bars: Vec<model::Bar> = csv::Reader::from_path(bundle.join("raw_model_input.csv"))
++        .unwrap()
++        .deserialize()
++        .collect::<Result<_, _>>()
++        .unwrap();
++    let prepared: Vec<_> = bars
++        .iter()
++        .copied()
++        .filter(|b| frozen_config().eligible(b))
++        .collect();
++    let first = date("2026-07-14");
++    let mut rust_state = BTreeMap::new();
++    model::Engine::new(frozen_config())
++        .replay(&prepared, |phase, engine, bar| {
++            if phase == "bar_end" && bar.ts_local.date() >= first {
++                rust_state.insert(bar.ts_local, engine_state(engine));
++            }
++            Ok(())
++        })
++        .unwrap();
++
++    for enable_dsvd in [false, true] {
++        let weekend_expected = env::var("B5_WEEKEND_REFERENCE").ok();
++        if enable_dsvd && weekend_expected.is_none() {
++            continue;
++        }
++        let mixed_state = if enable_dsvd {
++            mixed_rust_state(Path::new(weekend_expected.as_ref().unwrap()), &bars)
++        } else {
++            BTreeMap::new()
++        };
++        let mut reports = BTreeMap::new();
++        for policy in [Policy::WeekdayOnly, Policy::WeekendContextNoTrades] {
++            let mut cfg = Settings {
++                policy,
++                first_model_session: Some(first),
++                ..Settings::default()
++            };
++            if enable_dsvd {
++                cfg.dsvd_dates = bars
++                    .iter()
++                    .map(|b| b.ts_local.date())
++                    .filter(|d| !weekday(*d))
++                    .collect();
++            }
++            let mut s = Shadow::new(cfg);
++            let mut results = BTreeMap::new();
++            let mut tested_steps = 0;
++            let reference = if enable_dsvd && policy == Policy::WeekendContextNoTrades {
++                &mixed_state
++            } else {
++                &rust_state
++            };
++            for b in &bars {
++                let mut wire = wire(
++                    b.ts_local,
++                    [b.open, b.high, b.low, b.close],
++                    DataOrigin::Live,
++                );
++                wire.v = b.volume;
++                let id = (wire.close_time_utc * 1000 + 610_000, 0);
++                s.advance(&wire, id).unwrap();
++                if let Some(expected) = reference
++                    .get(&b.ts_local)
++                    .filter(|_| b.ts_local.time() < model::time(23, 40))
++                {
++                    assert_eq!(
++                        engine_state(s.engine.as_ref().unwrap()),
++                        *expected,
++                        "{}",
++                        b.ts_local
++                    );
++                    tested_steps += 1;
++                }
++                if let Some(record) = s.checkpoint.journal.get(&b.ts_local.date()) {
++                    results
++                        .entry(b.ts_local.date())
++                        .or_insert_with(|| record.clone());
++                }
++            }
++            let eligible: BTreeMap<_, _> = results
++                .iter()
++                .filter(|(_, r)| r["eligible_for_price_comparison"] == true)
++                .collect();
++            assert!(eligible.len() > 70);
++            let mut trades = Vec::new();
++            let mut events = Vec::new();
++            for r in eligible.values() {
++                trades.extend(
++                    r["model_reaction"]["trades"]
++                        .as_array()
++                        .unwrap()
++                        .iter()
++                        .cloned(),
++                );
++                events.extend(
++                    r["model_reaction"]["events"]
++                        .as_array()
++                        .unwrap()
++                        .iter()
++                        .cloned(),
++                );
++            }
++            let target = if enable_dsvd && policy == Policy::WeekendContextNoTrades {
++                Path::new(weekend_expected.as_ref().unwrap())
++            } else {
++                bundle
++            };
++            trades.sort_by_key(|r| {
++                (
++                    r["entry_ts"].as_str().unwrap().to_owned(),
++                    r["exit_ts"].as_str().unwrap().to_owned(),
++                )
++            });
++            // Both frozen references serialize event order by numerical callback.
++            assert_csv(&target.join("expected_trades.csv"), &trades, &["date"]);
++            assert_csv(&target.join("expected_events.csv"), &events, &[]);
++            if enable_dsvd && policy == Policy::WeekendContextNoTrades {
++                let mut reader =
++                    csv::Reader::from_path(target.join("expected_contexts.csv")).unwrap();
++                let mut compared = 0;
++                for row in reader.records() {
++                    let row = row.unwrap();
++                    let context = &eligible[&date(&row[0])]["context"];
++                    let prev = &context[0]["ohlc"];
++                    let prev2 = &context[1]["ohlc"];
++                    assert_eq!(&prev["first"].as_str().unwrap()[..10], &row[1]);
++                    assert_eq!(&prev2["first"].as_str().unwrap()[..10], &row[2]);
++                    let c = prev["close"].as_f64().unwrap();
++                    let values = [
++                        c,
++                        prev["high"].as_f64().unwrap() - prev["low"].as_f64().unwrap(),
++                        c / prev2["close"].as_f64().unwrap() - 1.0,
++                    ];
++                    for (actual, expected) in values.iter().zip(row.iter().skip(3)) {
++                        assert!(
++                            (actual - expected.parse::<f64>().unwrap()).abs() < 1e-8,
++                            "{row:?}"
++                        );
++                    }
++                    compared += 1;
++                }
++                assert_eq!(compared, eligible.len());
++            }
++            println!("{policy:?} DSVD={enable_dsvd}: sessions={}, Rust steps={tested_steps}, Python trades={}, events={}",
++                eligible.len(), trades.len(), events.len());
++            reports.insert(policy.name(), results);
++        }
++        let weekday = &reports[Policy::WeekdayOnly.name()];
++        let weekend = &reports[Policy::WeekendContextNoTrades.name()];
++        let common: Vec<_> = weekday
++            .iter()
++            .filter_map(|(d, w)| {
++                let e = weekend.get(d)?;
++                (w["eligible_for_price_comparison"] == true
++                    && e["eligible_for_price_comparison"] == true)
++                    .then_some((w, e))
++            })
++            .collect();
++        let totals = |branch: usize| {
++            common
++                .iter()
++                .map(|(w, e)| {
++                    let row = if branch == 0 { w } else { e };
++                    row["model_reaction"]["net_rub"].as_f64().unwrap()
++                })
++                .sum::<f64>()
++        };
++        println!(
++            "common sessions={}, net RUB weekday={:.2}, weekend={:.2}, delta={:.2}",
++            common.len(),
++            totals(0),
++            totals(1),
++            totals(1) - totals(0)
++        );
++    }
++}
+diff --git a/alor-rs-main/strategy-runtime/src/strategy_host.rs b/alor-rs-main/strategy-runtime/src/strategy_host.rs
+index fdea1ab01c492e7398c5accc820071215acde6dd..9c2f90c9da8aa352ffa84a3083cc3a3e7591fecc 100644
+--- a/alor-rs-main/strategy-runtime/src/strategy_host.rs
++++ b/alor-rs-main/strategy-runtime/src/strategy_host.rs
+@@ -100,6 +100,15 @@ pub struct CommandPrepared {
+ 
+ pub trait Strategy: Send + Sync {
+     fn on_bar(&mut self, ctx: &StrategyCtx, bar: &BarEvent) -> Vec<Intent>;
++    fn observe_shadow_bar(&mut self, _bar: &BarEvent, _redis_id: &str) -> anyhow::Result<bool> {
++        anyhow::bail!("strategy does not implement observed-only ingestion")
++    }
++    fn restore_shadow_checkpoint(
++        &mut self,
++        _state: crate::state::StrategyState,
++    ) -> anyhow::Result<()> {
++        anyhow::bail!("strategy does not implement observed-only restore")
++    }
+     fn on_ack(&mut self, ctx: &StrategyCtx, ack: &alor_protocol::CommandAck) -> Vec<Intent>;
+     fn on_order(&mut self, ctx: &StrategyCtx, ord: &OrderEvent) -> Vec<Intent>;
+     fn on_stop_order(&mut self, _ctx: &StrategyCtx, _ord: &StopOrderEvent) -> Vec<Intent> {
+diff --git a/alor-rs-main/strategy-runtime/src/strategy_registry.rs b/alor-rs-main/strategy-runtime/src/strategy_registry.rs
+index ce6100df1c38f0e31bd48f383c10494e1cae7d5d..9d930051f061068d56f29a1ae6bcd107e2e6a2a6 100644
+--- a/alor-rs-main/strategy-runtime/src/strategy_registry.rs
++++ b/alor-rs-main/strategy-runtime/src/strategy_registry.rs
+@@ -96,6 +96,12 @@ impl StrategyRegistry {
+                     uses_stop_orders: true,
+                 },
+             },
++            StrategyDescriptor {
++                kind: StrategyKind::UsdrubfH4w4Shadow,
++                display_name: "UsdrubfH4w4Shadow",
++                factory: crate::strategies::usdrubf_h4w4_shadow::create,
++                capabilities: StrategyCapabilities::default(),
++            },
+             StrategyDescriptor {
+                 kind: StrategyKind::RiAuthor4142,
+                 display_name: "RiAuthor4142",
+@@ -298,6 +304,7 @@ mod tests {
+                 StrategyKind::MockLiveProbe,
+                 StrategyKind::HybridIntraday,
+                 StrategyKind::AlorUsdrubfHybrid,
++                StrategyKind::UsdrubfH4w4Shadow,
+                 StrategyKind::RiAuthor4142,
+             ]
+         );
+@@ -358,11 +365,16 @@ mod tests {
+             StrategyKind::MockLiveProbe,
+             StrategyKind::HybridIntraday,
+             StrategyKind::AlorUsdrubfHybrid,
++            StrategyKind::UsdrubfH4w4Shadow,
+             StrategyKind::RiAuthor4142,
+         ] {
+-            let _strategy = registry
+-                .create(&sample_strategy_config(kind))
+-                .expect("strategy must be created");
++            let mut config = sample_strategy_config(kind);
++            if let crate::StrategySpecificConfig::UsdrubfH4w4Shadow(settings) =
++                config.specific_mut()
++            {
++                settings.first_model_session = chrono::NaiveDate::from_ymd_opt(2026, 12, 14);
++            }
++            let _strategy = registry.create(&config).expect("strategy must be created");
+         }
+     }
+ 

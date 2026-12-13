@@ -1,0 +1,2 @@
+# A unified diff encodes empty context as one ASCII space, including at the end.
+*.patch whitespace=-blank-at-eol,-blank-at-eof

@@ -1,0 +1,2462 @@
+diff --git a/alor-rs-main/alor-gateway/src/config.rs b/alor-rs-main/alor-gateway/src/config.rs
+index 005e728270b53be51dd4d8d7db40b3e4f21226e6..af6a6b88c1573eba14aa41e7821fcee0ff44dfa2 100644
+--- a/alor-rs-main/alor-gateway/src/config.rs
++++ b/alor-rs-main/alor-gateway/src/config.rs
+@@ -97,6 +97,37 @@ pub struct AlorGatewayConfig {
+     pub action_scope_close_timeout_ms: u64,
+     pub data_report_path: Option<String>,
+     pub bar_dump_path: Option<String>,
++    pub terminal_bar: Option<TerminalBarConfig>,
++}
++
++pub(crate) const TERMINAL_TF_SEC: i64 = 600;
++pub(crate) const TERMINAL_GRACE_SEC: i64 = 10;
++pub(crate) const TERMINAL_DEADLINE_SEC: i64 = 60;
++
++#[derive(Debug, Clone, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct TerminalBarConfig {
++    #[serde(default)]
++    pub enabled: bool,
++    #[serde(default)]
++    pub sessions: Vec<TerminalSession>,
++}
++
++#[derive(Debug, Clone, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct TerminalSession {
++    pub symbol: String,
++    pub session_date: String,
++    pub end_utc: i64,
++}
++
++impl TerminalBarConfig {
++    pub(crate) fn end_for(&self, symbol: &str, label: i64) -> Option<i64> {
++        self.sessions
++            .iter()
++            .find(|s| s.symbol == symbol && s.end_utc - TERMINAL_TF_SEC == label)
++            .map(|s| s.end_utc)
++    }
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -252,6 +283,7 @@ impl AlorGatewayConfig {
+             action_scope_close_timeout_ms: parse_u64("ALOR_ACTION_SCOPE_CLOSE_TIMEOUT_MS", 2_000)?,
+             data_report_path: env::var("DATA_REPORT_PATH").ok(),
+             bar_dump_path: env::var("BAR_DUMP_PATH").ok(),
++            terminal_bar: None,
+         })
+     }
+ 
+@@ -486,6 +518,7 @@ impl AlorGatewayConfig {
+             )?,
+             data_report_path: env::var("DATA_REPORT_PATH").ok(),
+             bar_dump_path: env::var("BAR_DUMP_PATH").ok(),
++            terminal_bar: None,
+         };
+ 
+         let derived = derive_config(&config);
+@@ -687,6 +720,7 @@ impl AlorGatewayConfig {
+             action_scope_close_timeout_ms: file_cfg.action_scope_close_timeout_ms.unwrap_or(2_000),
+             data_report_path: env::var("DATA_REPORT_PATH").ok(),
+             bar_dump_path: env::var("BAR_DUMP_PATH").ok(),
++            terminal_bar: terminal_config(&file_cfg.terminal_bar, file_cfg.tf_sec, &symbols)?,
+         })
+     }
+ 
+@@ -922,6 +956,7 @@ impl AlorGatewayConfig {
+             action_scope_close_timeout_ms: file_cfg.action_scope_close_timeout_ms.unwrap_or(2_000),
+             data_report_path: env::var("DATA_REPORT_PATH").ok(),
+             bar_dump_path: env::var("BAR_DUMP_PATH").ok(),
++            terminal_bar: terminal_config(&file_cfg.terminal_bar, file_cfg.tf_sec, &symbols)?,
+         };
+ 
+         track_file_sources(&file_cfg, &mut sources);
+@@ -936,6 +971,97 @@ impl AlorGatewayConfig {
+     }
+ }
+ 
++fn terminal_config(
++    config: &Option<TerminalBarConfig>,
++    tf_sec: Option<i64>,
++    symbols: &[String],
++) -> Result<Option<TerminalBarConfig>, ConfigError> {
++    let Some(config) = config.as_ref().filter(|c| c.enabled) else {
++        return Ok(None);
++    };
++    if tf_sec != Some(TERMINAL_TF_SEC) || config.sessions.is_empty() || config.sessions.len() > 366
++    {
++        return Err(ConfigError::InvalidTerminalBar(
++            "requires M10 and 1..=366 explicit sessions",
++        ));
++    }
++    let mut keys = std::collections::HashSet::new();
++    for session in &config.sessions {
++        let day = chrono::NaiveDate::parse_from_str(&session.session_date, "%Y-%m-%d").ok();
++        let end = chrono::DateTime::from_timestamp(session.end_utc.saturating_add(3 * 3600), 0)
++            .map(|t| t.date_naive());
++        if !symbols.contains(&session.symbol)
++            || session.end_utc <= TERMINAL_TF_SEC
++            || session.end_utc % TERMINAL_TF_SEC != 0
++            || day.is_none()
++            || day != end
++            || !keys.insert((&session.symbol, day))
++        {
++            return Err(ConfigError::InvalidTerminalBar(
++                "invalid symbol, date, boundary or duplicate session",
++            ));
++        }
++    }
++    Ok(Some(config.clone()))
++}
++
++#[cfg(test)]
++mod terminal_calendar_tests {
++    use super::*;
++
++    #[test]
++    fn terminal_calendar_pins_symbol_date_tf_and_explicit_close() {
++        let symbols = [
++            "USDRUBF".to_string(),
++            "IMOEXF".to_string(),
++            "RIZ6".to_string(),
++        ];
++        let fixture = |symbol: &str, date: &str, close: &str| TerminalSession {
++            symbol: symbol.to_string(),
++            session_date: date.to_string(),
++            end_utc: chrono::DateTime::parse_from_rfc3339(&format!("{date}T{close}+03:00"))
++                .unwrap()
++                .timestamp(),
++        };
++        let mut policy = TerminalBarConfig {
++            enabled: true,
++            sessions: vec![
++                fixture("USDRUBF", "2026-12-07", "23:50:00"),
++                fixture("USDRUBF", "2026-12-08", "23:50:00"),
++                fixture("USDRUBF", "2026-12-09", "23:50:00"),
++                fixture("IMOEXF", "2026-12-05", "19:00:00"),
++                fixture("IMOEXF", "2026-12-06", "19:00:00"),
++                fixture("RIZ6", "2026-12-17", "18:50:00"), // Synthetic shortened-session fixture.
++            ],
++        };
++        let parsed = terminal_config(&Some(policy.clone()), Some(600), &symbols)
++            .unwrap()
++            .unwrap();
++        for end in &policy.sessions {
++            assert_eq!(
++                parsed.end_for(&end.symbol, end.end_utc - 600),
++                Some(end.end_utc)
++            );
++            assert_eq!(parsed.end_for(&end.symbol, end.end_utc - 601), None);
++            assert_eq!(parsed.end_for(&end.symbol, end.end_utc - 60), None);
++        }
++        let cancelled = fixture("USDRUBF", "2026-11-29", "19:00:00");
++        assert_eq!(
++            parsed.end_for(&cancelled.symbol, cancelled.end_utc - 600),
++            None
++        );
++        assert!(terminal_config(&Some(policy.clone()), Some(60), &symbols).is_err());
++        policy.sessions.push(policy.sessions[0].clone());
++        assert!(terminal_config(&Some(policy.clone()), Some(600), &symbols).is_err());
++        policy.enabled = false;
++        assert!(
++            terminal_config(&Some(policy), Some(60), &symbols)
++                .unwrap()
++                .is_none()
++        );
++    }
++}
++
+ fn resolve_refresh_token_from_file(
+     file_cfg: &FileConfig,
+ ) -> Result<(String, &'static str), ConfigError> {
+@@ -958,6 +1084,8 @@ fn resolve_refresh_token_from_file(
+ 
+ #[derive(Debug, Error)]
+ pub enum ConfigError {
++    #[error("invalid terminal_bar policy: {0}")]
++    InvalidTerminalBar(&'static str),
+     #[error("missing env var {0}")]
+     MissingVar(&'static str),
+     #[error("missing required field {0}")]
+@@ -984,6 +1112,7 @@ pub enum ConfigError {
+ 
+ #[derive(Debug, Deserialize)]
+ struct FileConfig {
++    terminal_bar: Option<TerminalBarConfig>,
+     general: Option<GeneralConfig>,
+     portfolio: Option<String>,
+     exchange: Option<String>,
+diff --git a/alor-rs-main/alor-gateway/src/router.rs b/alor-rs-main/alor-gateway/src/router.rs
+index b6113e4afd3a08432ec0f1785962be352c49a671..20a772e8b4515e792de8db53a933e9b64994f3dd 100644
+--- a/alor-rs-main/alor-gateway/src/router.rs
++++ b/alor-rs-main/alor-gateway/src/router.rs
+@@ -3,8 +3,9 @@ use std::collections::HashMap;
+ use chrono::{DateTime, NaiveDateTime, Utc};
+ use serde_json::Value;
+ use tokio::sync::mpsc;
+-use tracing::{debug, trace, warn};
++use tracing::{debug, info, trace, warn};
+ 
++use crate::config::{TERMINAL_DEADLINE_SEC, TERMINAL_GRACE_SEC, TerminalBarConfig};
+ use crate::models::{BarEvent, DataOrigin, OrderEvent, PositionEvent, StopOrderEvent, TradeEvent};
+ 
+ pub struct Router;
+@@ -22,8 +23,43 @@ pub enum RouterControl {
+     AuthError(i64),
+ }
+ 
++#[derive(Clone, Copy)]
++pub(crate) struct TerminalEpoch {
++    pub id: u64,
++    pub subscribed_at_utc: i64,
++}
++
++pub(crate) enum RouterInput {
++    Raw {
++        value: Value,
++        terminal_epoch: Option<TerminalEpoch>,
++        received_at_utc: i64,
++    },
++    TerminalCheckpoint {
++        epoch: TerminalEpoch,
++        observed_at_utc: i64,
++        bars: Vec<(String, String, i64)>,
++    },
++}
++
++pub(crate) enum RoutedBar {
++    Ordinary(BarEvent),
++    TerminalFallback {
++        bar: BarEvent,
++        received_at_utc: i64,
++        end_utc: i64,
++    },
++}
++
++struct TerminalReceipt {
++    epoch: u64,
++    guid: String,
++    received_at_utc: i64,
++    label: i64,
++}
++
+ pub struct RouterStreams {
+-    pub bars_rx: mpsc::Receiver<BarEvent>,
++    pub(crate) bars_rx: mpsc::Receiver<RoutedBar>,
+     pub positions_rx: mpsc::Receiver<PositionEvent>,
+     pub orders_rx: mpsc::Receiver<OrderEvent>,
+     pub stop_orders_rx: mpsc::Receiver<StopOrderEvent>,
+@@ -32,9 +68,10 @@ pub struct RouterStreams {
+ }
+ 
+ impl Router {
+-    pub fn start(
+-        mut raw_rx: mpsc::Receiver<Value>,
++    pub(crate) fn start(
++        mut raw_rx: mpsc::Receiver<RouterInput>,
+         tf_sec: i64,
++        terminal: Option<TerminalBarConfig>,
+     ) -> (mpsc::Sender<RouterCommand>, RouterStreams) {
+         let (bars_tx, bars_rx) = mpsc::channel(1024);
+         let (positions_tx, positions_rx) = mpsc::channel(1024);
+@@ -46,6 +83,9 @@ impl Router {
+ 
+         tokio::spawn(async move {
+             let mut live_buffers: HashMap<String, BarEvent> = HashMap::new();
++            let mut terminal_receipts: HashMap<String, TerminalReceipt> = HashMap::new();
++            let mut queued_terminal: HashMap<String, i64> = HashMap::new();
++            let mut missing_terminal: HashMap<String, i64> = HashMap::new();
+             let mut live_cutoff_ts: Option<i64> = None;
+             let mut history_origin = DataOrigin::History;
+             loop {
+@@ -60,8 +100,44 @@ impl Router {
+                         }
+                     }
+                     value = raw_rx.recv() => {
+-                        let Some(value) = value else {
+-                            break;
++                        let (value, terminal_epoch, received_at_utc) = match value {
++                            None => break,
++                            Some(RouterInput::Raw { value, terminal_epoch, received_at_utc }) =>
++                                (value, terminal_epoch, received_at_utc),
++                            Some(RouterInput::TerminalCheckpoint { epoch, observed_at_utc, bars }) => {
++                                for (symbol, guid, end_utc) in bars {
++                                    let label = end_utc - tf_sec;
++                                    let valid_window = epoch.subscribed_at_utc < end_utc
++                                        && end_utc + TERMINAL_GRACE_SEC <= observed_at_utc
++                                        && observed_at_utc < end_utc + TERMINAL_DEADLINE_SEC
++                                        && Utc::now().timestamp() < end_utc + TERMINAL_DEADLINE_SEC;
++                                    if !valid_window
++                                        || terminal.as_ref().and_then(|p| p.end_for(&symbol, label)) != Some(end_utc)
++                                        || queued_terminal.get(&symbol).is_some_and(|previous| *previous >= label)
++                                    {
++                                        continue;
++                                    }
++                                    let bar = live_buffers.get(&symbol).filter(|b| b.close_time_utc == label);
++                                    let receipt = terminal_receipts.get(&symbol).filter(|r|
++                                        r.epoch == epoch.id && r.guid == guid && r.label == label
++                                            && (label..=observed_at_utc).contains(&r.received_at_utc));
++                                    let Some((bar, receipt)) = bar.zip(receipt) else {
++                                        if live_buffers.get(&symbol).is_none_or(|b| b.close_time_utc <= label)
++                                            && missing_terminal.get(&symbol) != Some(&label)
++                                        {
++                                            info!(%symbol, label, end_utc, "terminal candidate missing or unconfirmed; ordinary recovery retained");
++                                            missing_terminal.insert(symbol, label);
++                                        }
++                                        continue;
++                                    };
++                                    if bars_tx.try_send(RoutedBar::TerminalFallback {
++                                        bar: bar.clone(), received_at_utc: receipt.received_at_utc, end_utc,
++                                    }).is_ok() {
++                                        queued_terminal.insert(symbol, label);
++                                    }
++                                }
++                                continue;
++                            }
+                         };
+                         if let Some(code) = value.get("httpCode").and_then(Value::as_i64) {
+                             if matches!(code, 401 | 403) {
+@@ -76,10 +152,20 @@ impl Router {
+                             for bar in bars {
+                                 match bar.origin {
+                                     DataOrigin::History | DataOrigin::HistoryGap => {
+-                                        let _ = bars_tx.send(bar).await;
++                                        let _ = bars_tx.send(RoutedBar::Ordinary(bar)).await;
+                                     }
+                                     DataOrigin::Live => {
+                                         let symbol = bar.symbol.clone();
++                                        if terminal.as_ref().and_then(|p| p.end_for(&symbol, bar.close_time_utc)).is_some()
++                                            && live_buffers.get(&symbol).is_none_or(|b| b.close_time_utc <= bar.close_time_utc)
++                                        {
++                                            terminal_receipts.remove(&symbol);
++                                            if let Some((epoch, guid)) = terminal_epoch.zip(terminal_raw_guid(&value, &bar)) {
++                                                terminal_receipts.insert(symbol.clone(), TerminalReceipt {
++                                                    epoch: epoch.id, guid, received_at_utc, label: bar.close_time_utc,
++                                                });
++                                            }
++                                        }
+                                         match live_buffers.get(&symbol) {
+                                             None => {
+                                                 live_buffers.insert(symbol, bar);
+@@ -93,7 +179,7 @@ impl Router {
+                                                 live_buffers.insert(symbol, bar);
+                                             }
+                                             Some(prev) if bar.close_time_utc > prev.close_time_utc => {
+-                                                let _ = bars_tx.send(prev.clone()).await;
++                                                let _ = bars_tx.send(RoutedBar::Ordinary(prev.clone())).await;
+                                                 live_buffers.insert(symbol, bar);
+                                             }
+                                             Some(prev) => {
+@@ -148,6 +234,42 @@ impl Router {
+     }
+ }
+ 
++fn terminal_raw_guid(value: &Value, bar: &BarEvent) -> Option<String> {
++    let data = value.get("data")?;
++    let matches_bar = |item: &Value| {
++        item.get("symbol")
++            .or_else(|| item.get("code"))
++            .and_then(Value::as_str)
++            == Some(bar.symbol.as_str())
++            && item
++                .get("time")
++                .or_else(|| item.get("timestamp"))
++                .and_then(to_i64)
++                == Some(bar.close_time_utc)
++    };
++    let item = match data.as_array() {
++        Some(items) => items.iter().rev().find(|item| matches_bar(item))?,
++        None if matches_bar(data) => data,
++        None => return None,
++    };
++    // The ordinary parser tolerates absent fields; the alternate trigger does not.
++    if !["open", "high", "low", "close", "volume"]
++        .iter()
++        .all(|field| {
++            item.get(field)
++                .and_then(Value::as_f64)
++                .is_some_and(f64::is_finite)
++        })
++    {
++        return None;
++    }
++    value
++        .get("guid")
++        .and_then(Value::as_str)
++        .or_else(|| value.get("requestGuid").and_then(Value::as_str))
++        .map(str::to_owned)
++}
++
+ fn parse_bars(
+     value: &Value,
+     live_cutoff_ts: Option<i64>,
+@@ -465,6 +587,143 @@ mod tests {
+     use super::*;
+     use serde_json::json;
+ 
++    fn terminal_fixture() -> (TerminalBarConfig, i64, TerminalEpoch) {
++        let label = Utc::now().timestamp().div_euclid(600) * 600;
++        let end = label + 600;
++        (
++            TerminalBarConfig {
++                enabled: true,
++                sessions: vec![crate::config::TerminalSession {
++                    symbol: "USDRUBF".into(),
++                    session_date: "fixture".into(),
++                    end_utc: end,
++                }],
++            },
++            end,
++            TerminalEpoch {
++                id: 1,
++                subscribed_at_utc: label - 600,
++            },
++        )
++    }
++
++    fn raw_terminal(
++        epoch: TerminalEpoch,
++        received: i64,
++        label: i64,
++        close: Option<f64>,
++    ) -> RouterInput {
++        RouterInput::Raw {
++            value: json!({"guid":"bars1","data":{"symbol":"USDRUBF","time":label,
++                "open": 83.0, "high": 84.0, "low": 82.0, "close":close,"volume": 5.0}}),
++            terminal_epoch: Some(epoch),
++            received_at_utc: received,
++        }
++    }
++
++    fn checkpoint(epoch: TerminalEpoch, end: i64, delay: i64, guid: &str) -> RouterInput {
++        RouterInput::TerminalCheckpoint {
++            epoch,
++            observed_at_utc: end + delay,
++            bars: vec![("USDRUBF".into(), guid.into(), end)],
++        }
++    }
++
++    #[tokio::test]
++    async fn terminal_checkpoint_uses_latest_fifo_update_and_keeps_ordinary_fallback() {
++        let (config, end, epoch) = terminal_fixture();
++        let (send, input) = mpsc::channel(16);
++        let (cmd, mut streams) = Router::start(input, 600, Some(config));
++        send.send(raw_terminal(epoch, end - 2, end - 600, Some(83.1)))
++            .await
++            .unwrap();
++        send.send(checkpoint(epoch, end, 9, "bars1")).await.unwrap();
++        send.send(raw_terminal(epoch, end + 9, end - 600, Some(83.2)))
++            .await
++            .unwrap();
++        send.send(checkpoint(epoch, end, 10, "bars1"))
++            .await
++            .unwrap();
++        send.send(checkpoint(epoch, end, 11, "bars1"))
++            .await
++            .unwrap();
++        send.send(raw_terminal(epoch, end + 600, end + 600, Some(83.3)))
++            .await
++            .unwrap();
++        drop(send);
++        let RoutedBar::TerminalFallback {
++            bar,
++            received_at_utc,
++            end_utc,
++        } = streams.bars_rx.recv().await.unwrap()
++        else {
++            panic!("no terminal candidate")
++        };
++        assert_eq!((bar.c, received_at_utc, end_utc), (83.2, end + 9, end));
++        // The normal buffer was not consumed by a merely queued alternate emission.
++        let RoutedBar::Ordinary(bar) = streams.bars_rx.recv().await.unwrap() else {
++            panic!("ordinary bar lost")
++        };
++        assert_eq!((bar.close_time_utc, bar.c), (end - 600, 83.2));
++        assert!(streams.bars_rx.recv().await.is_none());
++        drop(cmd);
++    }
++
++    #[tokio::test]
++    async fn terminal_rejects_bad_epoch_guid_missing_ohlcv_and_expiry() {
++        let (config, end, epoch) = terminal_fixture();
++        let (send, input) = mpsc::channel(16);
++        let (_cmd, mut streams) = Router::start(input, 600, Some(config));
++        let new_epoch = TerminalEpoch { id: 2, ..epoch };
++        send.send(checkpoint(epoch, end, 10, "bars1"))
++            .await
++            .unwrap();
++        send.send(raw_terminal(epoch, end - 1, end - 600, Some(83.1)))
++            .await
++            .unwrap();
++        send.send(checkpoint(new_epoch, end, 10, "bars1"))
++            .await
++            .unwrap();
++        send.send(checkpoint(epoch, end, 10, "unacked"))
++            .await
++            .unwrap();
++        send.send(checkpoint(epoch, end, 60, "bars1"))
++            .await
++            .unwrap();
++        send.send(raw_terminal(new_epoch, end + 1, end - 600, None))
++            .await
++            .unwrap();
++        send.send(checkpoint(new_epoch, end, 10, "bars1"))
++            .await
++            .unwrap();
++        drop(send);
++        assert!(streams.bars_rx.recv().await.is_none());
++    }
++
++    #[tokio::test]
++    async fn disabled_and_next_label_first_do_not_enqueue_terminal_fallback() {
++        let (config, end, epoch) = terminal_fixture();
++        for config in [None, Some(config)] {
++            let (send, input) = mpsc::channel(16);
++            let (_cmd, mut streams) = Router::start(input, 600, config);
++            send.send(raw_terminal(epoch, end - 1, end - 600, Some(83.1)))
++                .await
++                .unwrap();
++            send.send(raw_terminal(epoch, end, end, Some(83.3)))
++                .await
++                .unwrap();
++            send.send(checkpoint(epoch, end, 10, "bars1"))
++                .await
++                .unwrap();
++            drop(send);
++            assert!(matches!(
++                streams.bars_rx.recv().await,
++                Some(RoutedBar::Ordinary(_))
++            ));
++            assert!(streams.bars_rx.recv().await.is_none());
++        }
++    }
++
+     #[test]
+     fn parse_bars_respects_origin_cutoff() {
+         let value = json!({
+diff --git a/alor-rs-main/alor-gateway/src/services/event_publisher.rs b/alor-rs-main/alor-gateway/src/services/event_publisher.rs
+index d3c86ba67ea33d5896b39052df5f124a2fe6f176..2ba9bbab9c1cecac950beee66437204c46f45159 100644
+--- a/alor-rs-main/alor-gateway/src/services/event_publisher.rs
++++ b/alor-rs-main/alor-gateway/src/services/event_publisher.rs
+@@ -3,10 +3,12 @@ use std::time::{Duration, Instant};
+ 
+ use tokio::sync::mpsc::error::TrySendError;
+ use tokio::sync::{mpsc, watch};
+-use tracing::warn;
++use tracing::{info, warn};
+ 
++use crate::config::TERMINAL_DEADLINE_SEC;
+ use crate::health::HealthState;
+-use crate::transport::{EventMessage, EventSink};
++use crate::models::BarEvent;
++use crate::transport::{EventMessage, EventSink, TerminalAppend, TerminalDelivery};
+ 
+ #[derive(Debug, Clone)]
+ pub struct EventPublisherConfig {
+@@ -38,6 +40,19 @@ pub struct EventPublisherHandle {
+ }
+ 
+ impl EventPublisherHandle {
++    pub(crate) fn try_terminal_fallback(&self, bar: BarEvent, end_utc: i64, received_at_utc: i64) {
++        let symbol = bar.symbol.clone();
++        let label = bar.close_time_utc;
++        match self.tx.try_send(EventMessage::TerminalBar {
++            bar,
++            end_utc,
++            delivery: TerminalDelivery::Fallback { received_at_utc },
++        }) {
++            Ok(()) => info!(%symbol, label, end_utc, received_at_utc, "terminal queued"),
++            Err(_) => warn!(%symbol, label, end_utc, "terminal not queued: publisher unavailable"),
++        }
++    }
++
+     pub fn publish_lossy(&self, event: EventMessage) {
+         match self.tx.try_send(event) {
+             Ok(()) => {
+@@ -127,13 +142,39 @@ async fn publish_with_retry(
+     msg: EventMessage,
+     degraded_since: &mut Option<Instant>,
+ ) {
++    if let EventMessage::TerminalBar {
++        bar,
++        end_utc,
++        delivery: delivery @ TerminalDelivery::Fallback { .. },
++    } = msg
++    {
++        publish_terminal_bounded(sink, bar, end_utc, delivery).await;
++        return;
++    }
+     let mut backoff = Duration::from_millis(config.retry_base_ms);
+     loop {
+-        let result = tokio::time::timeout(
+-            Duration::from_millis(config.publish_timeout_ms),
+-            publish_event(sink, msg.clone()),
+-        )
+-        .await;
++        let result = match &msg {
++            EventMessage::TerminalBar {
++                bar,
++                end_utc,
++                delivery,
++            } => match publish_terminal_bounded(sink, bar.clone(), *end_utc, *delivery).await {
++                TerminalPublishOutcome::Confirmed => Ok(Ok(())),
++                TerminalPublishOutcome::Unconfirmed => return,
++                TerminalPublishOutcome::RetryTransport => {
++                    warn!(symbol = %bar.symbol, label = bar.close_time_utc,
++                            "ordinary terminal waiting for Redis recovery");
++                    Ok(Err(anyhow::anyhow!("terminal Redis transport unavailable")))
++                }
++            },
++            _ => {
++                tokio::time::timeout(
++                    Duration::from_millis(config.publish_timeout_ms),
++                    publish_event(sink, msg.clone()),
++                )
++                .await
++            }
++        };
+         match result {
+             Ok(Ok(())) => {
+                 let mut guard = health.write();
+@@ -176,9 +217,109 @@ async fn publish_with_retry(
+     }
+ }
+ 
++enum TerminalPublishOutcome {
++    Confirmed,
++    Unconfirmed,
++    RetryTransport,
++}
++
++async fn publish_terminal_bounded(
++    sink: &Arc<dyn EventSink>,
++    bar: BarEvent,
++    end_utc: i64,
++    delivery: TerminalDelivery,
++) -> TerminalPublishOutcome {
++    let deadline_ms = (end_utc + TERMINAL_DEADLINE_SEC) * 1_000;
++    let label = bar.close_time_utc;
++    let ordinary = delivery == TerminalDelivery::Ordinary;
++    let mut attempted = false;
++    let mut timed_out = false;
++    for attempt in 0..=2 {
++        if attempt == 2 {
++            if !ordinary {
++                break;
++            }
++            if let Ok(Ok(Some(id))) =
++                tokio::time::timeout(Duration::from_millis(250), sink.confirm_terminal_bar(&bar))
++                    .await
++            {
++                info!(symbol = %bar.symbol, label, %id, "terminal row confirmed by readback");
++                return TerminalPublishOutcome::Confirmed;
++            }
++            // A shared outage keeps this existing queue item for the normal
++            // retry/backoff. A responsive Redis gets at most one final attempt
++            // after a timeout, in case it recovered during readback.
++            if tokio::time::timeout(
++                Duration::from_millis(250),
++                sink.terminal_transport_unavailable(),
++            )
++            .await
++            .unwrap_or(true)
++            {
++                return TerminalPublishOutcome::RetryTransport;
++            }
++            if !timed_out {
++                break;
++            }
++        }
++        let remaining_ms = if ordinary {
++            250
++        } else {
++            deadline_ms - chrono::Utc::now().timestamp_millis()
++        };
++        if remaining_ms <= 0 {
++            break;
++        }
++        attempted = true;
++        let result = tokio::time::timeout(
++            Duration::from_millis(remaining_ms.min(250) as u64),
++            sink.publish_terminal_bar(bar.clone(), end_utc, delivery),
++        )
++        .await;
++        match result {
++            Ok(Ok(TerminalAppend::Confirmed { id, appended })) => {
++                let append_ms = id
++                    .split_once('-')
++                    .and_then(|(ms, _)| ms.parse::<i64>().ok());
++                let timely =
++                    append_ms.is_some_and(|ms| (end_utc * 1_000..deadline_ms).contains(&ms));
++                info!(symbol = %bar.symbol, label, end_utc, %id, appended, timely,
++                    append_lag_ms = ?append_ms.map(|ms| ms - end_utc * 1_000),
++                    "terminal append confirmed");
++                return TerminalPublishOutcome::Confirmed;
++            }
++            Ok(Ok(TerminalAppend::WindowClosed)) => {
++                warn!(symbol = %bar.symbol, label, end_utc, "terminal window closed: no row found");
++                return TerminalPublishOutcome::Unconfirmed;
++            }
++            Ok(Ok(TerminalAppend::TransportUnavailable)) => {
++                return if ordinary {
++                    TerminalPublishOutcome::RetryTransport
++                } else {
++                    TerminalPublishOutcome::Unconfirmed
++                };
++            }
++            Ok(Err(error)) => warn!(symbol = %bar.symbol, label, ?delivery, ?error,
++                "terminal append attempt failed"),
++            Err(_) => {
++                timed_out = true;
++                warn!(symbol = %bar.symbol, label, ?delivery, "terminal append attempt timed out")
++            }
++        }
++    }
++    if attempted {
++        warn!(symbol = %bar.symbol, label, end_utc, ?delivery,
++            "terminal append unconfirmed; publisher continues");
++    } else {
++        warn!(symbol = %bar.symbol, label, end_utc, "terminal window closed before append");
++    }
++    TerminalPublishOutcome::Unconfirmed
++}
++
+ async fn publish_event(sink: &Arc<dyn EventSink>, msg: EventMessage) -> anyhow::Result<()> {
+     match msg {
+         EventMessage::Bar(event) => sink.publish_bar(event).await,
++        EventMessage::TerminalBar { .. } => unreachable!("terminal delivery uses a bounded path"),
+         EventMessage::Order(event) => sink.publish_order(event).await,
+         EventMessage::StopOrder(event) => sink.publish_stop_order(event).await,
+         EventMessage::Trade(event) => sink.publish_trade(event).await,
+@@ -198,6 +339,9 @@ mod tests {
+ 
+     struct TestSink {
+         calls: AtomicUsize,
++        terminal_calls: AtomicUsize,
++        terminal_readbacks: AtomicUsize,
++        unavailable_attempts: usize,
+     }
+ 
+     #[async_trait::async_trait]
+@@ -205,6 +349,29 @@ mod tests {
+         async fn publish_bar(&self, _event: crate::models::BarEvent) -> anyhow::Result<()> {
+             self.fail_once_then_ok()
+         }
++        async fn publish_terminal_bar(
++            &self,
++            _: BarEvent,
++            _: i64,
++            _: TerminalDelivery,
++        ) -> anyhow::Result<TerminalAppend> {
++            let attempt = self.terminal_calls.fetch_add(1, Ordering::SeqCst);
++            if self.unavailable_attempts > 0 {
++                return Ok(if attempt < self.unavailable_attempts {
++                    TerminalAppend::TransportUnavailable
++                } else {
++                    TerminalAppend::Confirmed {
++                        id: "1-0".into(),
++                        appended: true,
++                    }
++                });
++            }
++            std::future::pending().await
++        }
++        async fn confirm_terminal_bar(&self, _: &BarEvent) -> anyhow::Result<Option<String>> {
++            self.terminal_readbacks.fetch_add(1, Ordering::SeqCst);
++            std::future::pending().await
++        }
+         async fn publish_order(&self, _event: crate::models::OrderEvent) -> anyhow::Result<()> {
+             self.fail_once_then_ok()
+         }
+@@ -291,6 +458,9 @@ mod tests {
+     async fn event_sink_degraded_on_failure() {
+         let sink = Arc::new(TestSink {
+             calls: AtomicUsize::new(0),
++            terminal_calls: AtomicUsize::new(0),
++            terminal_readbacks: AtomicUsize::new(0),
++            unavailable_attempts: 0,
+         });
+         let health = Arc::new(parking_lot::RwLock::new(HealthState::default()));
+         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+@@ -311,4 +481,127 @@ mod tests {
+         assert!(health.read().event_sink_degraded);
+         let _ = shutdown_tx.send(true);
+     }
++
++    #[tokio::test]
++    async fn terminal_timeout_does_not_hold_the_ordinary_publisher() {
++        for fallback in [true, false] {
++            assert_bounded_terminal(fallback).await;
++        }
++    }
++
++    async fn assert_bounded_terminal(fallback: bool) {
++        let sink = Arc::new(TestSink {
++            calls: AtomicUsize::new(1),
++            terminal_calls: AtomicUsize::new(0),
++            terminal_readbacks: AtomicUsize::new(0),
++            unavailable_attempts: 0,
++        });
++        let health = Arc::new(parking_lot::RwLock::new(HealthState::default()));
++        let (shutdown_tx, shutdown_rx) = watch::channel(false);
++        let (publisher, join) = start_event_publisher(
++            sink.clone(),
++            health.clone(),
++            shutdown_rx,
++            EventPublisherConfig::default(),
++        );
++        let end = chrono::Utc::now().timestamp() - if fallback { 10 } else { 3600 };
++        let bar = BarEvent {
++            symbol: "USDRUBF".into(),
++            close_time_utc: end - 600,
++            o: 83.0,
++            h: 84.0,
++            l: 82.0,
++            c: 83.0,
++            v: 10.0,
++            origin: crate::models::DataOrigin::Live,
++        };
++        if fallback {
++            publisher.try_terminal_fallback(bar, end, end - 1);
++        } else {
++            publisher
++                .publish_critical(EventMessage::TerminalBar {
++                    bar,
++                    end_utc: end,
++                    delivery: TerminalDelivery::Ordinary,
++                })
++                .await;
++        }
++        publisher
++            .publish_critical(EventMessage::Health(HealthState::default()))
++            .await;
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while sink.calls.load(Ordering::SeqCst) < 2 {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++        assert_eq!(
++            sink.terminal_calls.load(Ordering::SeqCst),
++            if fallback { 2 } else { 3 }
++        );
++        assert_eq!(
++            sink.terminal_readbacks.load(Ordering::SeqCst),
++            usize::from(!fallback)
++        );
++        assert!(!health.read().event_sink_degraded);
++        shutdown_tx.send(true).unwrap();
++        join.await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn ordinary_terminal_waits_for_shared_transport_before_next_event() {
++        let sink = Arc::new(TestSink {
++            calls: AtomicUsize::new(1),
++            terminal_calls: AtomicUsize::new(0),
++            terminal_readbacks: AtomicUsize::new(0),
++            unavailable_attempts: 4,
++        });
++        let health = Arc::new(parking_lot::RwLock::new(HealthState::default()));
++        let (shutdown_tx, shutdown_rx) = watch::channel(false);
++        let (publisher, join) = start_event_publisher(
++            sink.clone(),
++            health.clone(),
++            shutdown_rx,
++            EventPublisherConfig {
++                retry_base_ms: 250,
++                retry_max_ms: 250,
++                ..EventPublisherConfig::default()
++            },
++        );
++        let end = chrono::Utc::now().timestamp() - 3_600;
++        publisher
++            .publish_critical(EventMessage::TerminalBar {
++                bar: BarEvent {
++                    symbol: "USDRUBF".into(),
++                    close_time_utc: end - 600,
++                    o: 83.0,
++                    h: 84.0,
++                    l: 82.0,
++                    c: 83.0,
++                    v: 10.0,
++                    origin: crate::models::DataOrigin::HistoryGap,
++                },
++                end_utc: end,
++                delivery: TerminalDelivery::Ordinary,
++            })
++            .await;
++        publisher
++            .publish_critical(EventMessage::Health(HealthState::default()))
++            .await;
++        tokio::time::sleep(Duration::from_millis(800)).await;
++        assert_eq!(sink.calls.load(Ordering::SeqCst), 1);
++        assert!(health.read().event_sink_degraded);
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while sink.calls.load(Ordering::SeqCst) < 2 {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++        assert_eq!(sink.terminal_calls.load(Ordering::SeqCst), 5);
++        assert_eq!(health.read().event_publish_retries_total, 4);
++        shutdown_tx.send(true).unwrap();
++        join.await.unwrap();
++    }
+ }
+diff --git a/alor-rs-main/alor-gateway/src/supervisor.rs b/alor-rs-main/alor-gateway/src/supervisor.rs
+index c22e2f38592080e2722a3caf6922e5c9a9877052..d83af8e7e1afefe7b70489e26492a332d082a58b 100644
+--- a/alor-rs-main/alor-gateway/src/supervisor.rs
++++ b/alor-rs-main/alor-gateway/src/supervisor.rs
+@@ -12,7 +12,7 @@ use uuid::Uuid;
+ 
+ use crate::action_scope_cws::{ActionScopeCwsConfig, ActionScopeCwsManager};
+ use crate::auth::TokenProvider;
+-use crate::config::{AlorGatewayConfig, derive_config};
++use crate::config::{AlorGatewayConfig, TERMINAL_DEADLINE_SEC, TerminalBarConfig, derive_config};
+ use crate::cws_client::CwsClient;
+ use crate::data_quality::{
+     BarQualityStats, BarValidationConfig, BarValidator, IgnoredReason, PendingAcks, PendingReport,
+@@ -21,7 +21,7 @@ use crate::data_quality::{
+ use crate::gateway_events::{GatewayEvent, log_event};
+ use crate::health::{GatewayPhase, HealthState, ResyncMode};
+ use crate::models::{BarEvent, DataOrigin};
+-use crate::router::{Router, RouterCommand, RouterControl};
++use crate::router::{RoutedBar, Router, RouterCommand, RouterControl, RouterInput, TerminalEpoch};
+ use crate::services::command_consumer::{
+     CommandConsumerConfig, CommandConsumerInfo, run_command_consumer,
+ };
+@@ -33,7 +33,7 @@ use crate::state::orders_manager::OrdersManager;
+ use crate::state::positions_manager::PositionsManager;
+ use crate::state::stop_orders_manager::StopOrdersManager;
+ use crate::strategy_adapter::StrategyRunner;
+-use crate::transport::{CommandSink, CommandSource, EventMessage, EventSink};
++use crate::transport::{CommandSink, CommandSource, EventMessage, EventSink, TerminalDelivery};
+ use crate::ws_hub::{BackfillPlan, ConnEvent, WsEvent, WsHub, WsHubHandle};
+ use alor_types::{
+     Action, MarketState, Scheduler, StrategyBar, StrategyContext, StrategyCore, TradingPeriods,
+@@ -281,7 +281,8 @@ impl Supervisor {
+         };
+         let (phase_tx, phase_rx) = watch::channel(initial_phase);
+ 
+-        let (router_cmd_tx, streams) = Router::start(raw_rx, cfg.tf_sec);
++        let terminal_policy = cfg.terminal_bar.clone().filter(|c| c.enabled);
++        let (router_cmd_tx, streams) = Router::start(raw_rx, cfg.tf_sec, terminal_policy.clone());
+ 
+         let (positions_tx, positions_rx) = mpsc::channel(1024);
+         let (orders_tx, orders_rx) = mpsc::channel(1024);
+@@ -311,11 +312,18 @@ impl Supervisor {
+             let gap_backfill_padding_bars = cfg.gap_backfill_padding_bars;
+             let bar_quality_stats = bar_quality_stats.clone();
+             let pending_acks = pending_acks.clone();
++            let terminal_enabled = terminal_policy.is_some();
+             async move {
+                 let mut current_generation: u64 = 0;
++                let mut terminal_epoch_id = 0_u64;
++                let mut terminal_epoch = None;
+                 while let Some(event) = ws_events.recv().await {
+                     match event {
+-                        WsEvent::Raw { value, generation } => {
++                        WsEvent::Raw {
++                            value,
++                            generation,
++                            received_at_utc,
++                        } => {
+                             if generation != current_generation {
+                                 if let Some(symbol) = extract_symbol(&value) {
+                                     bar_quality_stats
+@@ -324,12 +332,17 @@ impl Supervisor {
+                                 }
+                                 continue;
+                             }
+-                            match raw_tx.try_send(value) {
++                            match raw_tx.try_send(RouterInput::Raw {
++                                value,
++                                terminal_epoch,
++                                received_at_utc,
++                            }) {
+                                 Ok(()) => {
+                                     let mut guard = health.write();
+                                     guard.backpressure_lagged = false;
+                                 }
+                                 Err(error) => {
++                                    terminal_epoch = None;
+                                     let mut guard = health.write();
+                                     guard.backpressure_lagged = true;
+                                     guard.readiness = false;
+@@ -338,6 +351,21 @@ impl Supervisor {
+                                 }
+                             }
+                         }
++                        WsEvent::TerminalCheckpoint {
++                            generation,
++                            observed_at_utc,
++                            bars,
++                        } => {
++                            let ready = generation == current_generation
++                                && *phase_tx.borrow() == GatewayPhase::LiveReady;
++                            if let Some(epoch) = terminal_epoch.filter(|_| ready) {
++                                let _ = raw_tx.try_send(RouterInput::TerminalCheckpoint {
++                                    epoch,
++                                    observed_at_utc,
++                                    bars,
++                                });
++                            }
++                        }
+                         WsEvent::Conn {
+                             event: conn,
+                             generation,
+@@ -347,6 +375,9 @@ impl Supervisor {
+                             } else if generation != current_generation {
+                                 continue;
+                             }
++                            if !matches!(conn, ConnEvent::Connected) {
++                                terminal_epoch = None;
++                            }
+                             let mut guard = health.write();
+                             match conn {
+                                 ConnEvent::Connected => guard.ws_connected = true,
+@@ -388,6 +419,13 @@ impl Supervisor {
+                             if generation != current_generation {
+                                 continue;
+                             }
++                            if terminal_enabled {
++                                terminal_epoch_id += 1;
++                                terminal_epoch = Some(TerminalEpoch {
++                                    id: terminal_epoch_id,
++                                    subscribed_at_utc: wallclock_ts,
++                                });
++                            }
+                             let live_cutoff_ts = wallclock_ts - (2 * cfg.tf_sec);
+                             if !skip_history {
+                                 debug!(
+@@ -765,7 +803,25 @@ impl Supervisor {
+                 let mut history_count: u64 = 0;
+                 let mut logged_live_start = false;
+                 let mut pending_live_updates: HashMap<String, Vec<BarEvent>> = HashMap::new();
+-                while let Some(bar) = bars_rx_inner.recv().await {
++                while let Some(routed) = bars_rx_inner.recv().await {
++                    let bar = match routed {
++                        RoutedBar::Ordinary(bar) => bar,
++                        RoutedBar::TerminalFallback {
++                            bar,
++                            received_at_utc,
++                            end_utc,
++                        } => {
++                            let watermark = last_emitted_bar_ts.read().get(&bar.symbol).copied();
++                            let eligible = Utc::now().timestamp() < end_utc + TERMINAL_DEADLINE_SEC
++                                && *phase_tx.borrow() == GatewayPhase::LiveReady
++                                && bar_validator.validate(&bar, watermark).is_ok();
++                            if let Some(publisher) = publisher.as_ref().filter(|_| eligible) {
++                                publisher.try_terminal_fallback(bar, end_utc, received_at_utc);
++                            }
++                            // Never advance the ordinary watermark on a queued/uncertain fallback.
++                            continue;
++                        }
++                    };
+                     bar_quality_stats.write().record_received(&bar.symbol);
+                     {
+                         let mut guard = health.write();
+@@ -826,6 +882,7 @@ impl Supervisor {
+                                     &bar_dump,
+                                     &emitted_tx,
+                                     publisher.as_ref(),
++                                    terminal_policy.as_ref(),
+                                 )
+                                 .await;
+                             }
+@@ -917,6 +974,7 @@ impl Supervisor {
+                                 &bar_dump,
+                                 &emitted_tx,
+                                 publisher.as_ref(),
++                                terminal_policy.as_ref(),
+                                 &buffered_bars,
+                                 &mut pending_live_updates,
+                                 &mut logged_live_start,
+@@ -1228,6 +1286,7 @@ async fn record_emitted(
+     bar_dump: &Arc<Mutex<Option<std::io::BufWriter<std::fs::File>>>>,
+     emitted_tx: &Option<broadcast::Sender<BarEvent>>,
+     publisher: Option<&EventPublisherHandle>,
++    terminal: Option<&TerminalBarConfig>,
+ ) {
+     bar_quality_stats
+         .write()
+@@ -1236,9 +1295,15 @@ async fn record_emitted(
+         let _ = sender.send(bar.clone());
+     }
+     if let Some(publisher) = publisher {
+-        publisher
+-            .publish_critical(EventMessage::Bar(bar.clone()))
+-            .await;
++        let event = match terminal.and_then(|p| p.end_for(&bar.symbol, bar.close_time_utc)) {
++            Some(end_utc) => EventMessage::TerminalBar {
++                bar: bar.clone(),
++                end_utc,
++                delivery: TerminalDelivery::Ordinary,
++            },
++            None => EventMessage::Bar(bar.clone()),
++        };
++        publisher.publish_critical(event).await;
+     }
+     if let Some(writer) = bar_dump.lock().as_mut() {
+         let _ = writeln!(
+@@ -1338,6 +1403,7 @@ async fn flush_pending_live(
+     bar_dump: &Arc<Mutex<Option<std::io::BufWriter<std::fs::File>>>>,
+     emitted_tx: &Option<broadcast::Sender<BarEvent>>,
+     publisher: Option<&EventPublisherHandle>,
++    terminal: Option<&TerminalBarConfig>,
+     buffered_bars: &Arc<RwLock<HashMap<String, u64>>>,
+     pending: &mut HashMap<String, Vec<BarEvent>>,
+     logged_live_start: &mut bool,
+@@ -1359,8 +1425,15 @@ async fn flush_pending_live(
+             for bar in bars {
+                 match emit_bar(bars_tx, last_emitted, &bar).await {
+                     EmitResult::Emitted => {
+-                        record_emitted(&bar, bar_quality_stats, bar_dump, emitted_tx, publisher)
+-                            .await;
++                        record_emitted(
++                            &bar,
++                            bar_quality_stats,
++                            bar_dump,
++                            emitted_tx,
++                            publisher,
++                            terminal,
++                        )
++                        .await;
+                     }
+                     EmitResult::DuplicateOrOld => {
+                         bar_quality_stats
+diff --git a/alor-rs-main/alor-gateway/src/transport.rs b/alor-rs-main/alor-gateway/src/transport.rs
+index f310224acba531fa277e28754b578c92488f9b27..be7180d39b146205e4ab2777bb506526c15dbc1f 100644
+--- a/alor-rs-main/alor-gateway/src/transport.rs
++++ b/alor-rs-main/alor-gateway/src/transport.rs
+@@ -15,6 +15,11 @@ use crate::models::{
+ #[derive(Debug, Clone)]
+ pub enum EventMessage {
+     Bar(BarEvent),
++    TerminalBar {
++        bar: BarEvent,
++        end_utc: i64,
++        delivery: TerminalDelivery,
++    },
+     Order(OrderEvent),
+     StopOrder(StopOrderEvent),
+     Trade(TradeEvent),
+@@ -25,6 +30,19 @@ pub enum EventMessage {
+     SnapshotPositions(PositionsSnapshot),
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TerminalDelivery {
++    Ordinary,
++    Fallback { received_at_utc: i64 },
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum TerminalAppend {
++    Confirmed { id: String, appended: bool },
++    WindowClosed,
++    TransportUnavailable,
++}
++
+ #[derive(Debug, Clone)]
+ pub struct TransportConfig {
+     pub redis_url: String,
+@@ -81,6 +99,28 @@ pub struct StreamNames {
+ #[async_trait]
+ pub trait EventSink: Send + Sync {
+     async fn publish_bar(&self, event: BarEvent) -> Result<()>;
++    async fn publish_terminal_bar(
++        &self,
++        bar: BarEvent,
++        _end_utc: i64,
++        delivery: TerminalDelivery,
++    ) -> Result<TerminalAppend> {
++        anyhow::ensure!(
++            delivery == TerminalDelivery::Ordinary,
++            "terminal fallback requires confirmed Redis delivery"
++        );
++        self.publish_bar(bar).await?;
++        Ok(TerminalAppend::Confirmed {
++            id: String::new(),
++            appended: true,
++        })
++    }
++    async fn confirm_terminal_bar(&self, _bar: &BarEvent) -> Result<Option<String>> {
++        Ok(None)
++    }
++    async fn terminal_transport_unavailable(&self) -> bool {
++        false
++    }
+     async fn publish_order(&self, event: OrderEvent) -> Result<()>;
+     async fn publish_stop_order(&self, event: StopOrderEvent) -> Result<()>;
+     async fn publish_trade(&self, event: TradeEvent) -> Result<()>;
+diff --git a/alor-rs-main/alor-gateway/src/transport_redis.rs b/alor-rs-main/alor-gateway/src/transport_redis.rs
+index 5b910dbf8565c5329f5549927782921f1b88d20b..dc08706b299911dfe2694f1398bae59387f72085 100644
+--- a/alor-rs-main/alor-gateway/src/transport_redis.rs
++++ b/alor-rs-main/alor-gateway/src/transport_redis.rs
+@@ -8,12 +8,48 @@ use uuid::Uuid;
+ 
+ use alor_protocol::{CommandAck, Envelope, MessageType, OrderCommand, SCHEMA_VERSION};
+ 
++use crate::config::{TERMINAL_DEADLINE_SEC, TERMINAL_GRACE_SEC, TERMINAL_TF_SEC};
+ use crate::health::HealthState;
+ use crate::models::{
+     BarEvent, OrderEvent, OrdersSnapshot, PositionEvent, PositionsSnapshot, StopOrderEvent,
+     StopOrdersSnapshot, TradeEvent,
+ };
+-use crate::transport::{CommandEnvelope, CommandSink, CommandSource, EventSink, TransportConfig};
++use crate::transport::{
++    CommandEnvelope, CommandSink, CommandSource, EventSink, TerminalAppend, TerminalDelivery,
++    TransportConfig,
++};
++
++const TERMINAL_SCAN_LIMIT: usize = 512;
++
++fn redis_unavailable(error: &redis::RedisError, connecting: bool) -> bool {
++    (connecting && error.is_io_error())
++        || matches!(
++            error.code(),
++            Some(
++                "LOADING"
++                    | "CLUSTERDOWN"
++                    | "MASTERDOWN"
++                    | "READONLY"
++                    | "MISCONF"
++                    | "NOREPLICAS"
++                    | "OOM"
++                    | "BUSY"
++            )
++        )
++}
++
++fn terminal_eval_rejected(error: &redis::RedisError) -> bool {
++    let detail = error.detail().unwrap_or_default();
++    match error.code() {
++        Some("NOPERM") => {
++            detail == "this user has no permissions to run the 'eval' command"
++                || (detail.starts_with("User ")
++                    && detail.ends_with(" has no permissions to run the 'eval' command"))
++        }
++        Some("ERR") => detail.starts_with("unknown command 'EVAL',"),
++        _ => false,
++    }
++}
+ 
+ pub struct RedisEventSink {
+     client: redis::Client,
+@@ -52,6 +88,75 @@ impl RedisEventSink {
+             .await?;
+         Ok(())
+     }
++
++    async fn read_terminal(
++        &self,
++        conn: &mut redis::aio::MultiplexedConnection,
++        bar: &BarEvent,
++    ) -> Result<(Option<String>, bool)> {
++        let rows: redis::streams::StreamRangeReply = redis::cmd("XREVRANGE")
++            .arg(&self.config.streams.bars)
++            .arg("+")
++            .arg(
++                bar.close_time_utc
++                    .saturating_sub(TERMINAL_TF_SEC)
++                    .max(0)
++                    .saturating_mul(1_000),
++            )
++            .arg("COUNT")
++            .arg(TERMINAL_SCAN_LIMIT + 1)
++            .query_async(conn)
++            .await?;
++        let complete = rows.ids.len() <= TERMINAL_SCAN_LIMIT;
++        let id = rows.ids.into_iter().find_map(|row| {
++            let json = row.get::<String>("payload")?;
++            let event: Envelope<BarEvent> = serde_json::from_str(&json).ok()?;
++            (event.msg_type == MessageType::Bar
++                && event.payload.symbol == bar.symbol
++                && event.payload.close_time_utc == bar.close_time_utc)
++                .then_some(row.id)
++        });
++        Ok((id, complete))
++    }
++
++    async fn ordinary_terminal_without_eval(
++        &self,
++        conn: &mut redis::aio::MultiplexedConnection,
++        bar: &BarEvent,
++        json: &str,
++    ) -> Result<TerminalAppend> {
++        let stream = &self.config.streams.bars;
++        // This connection is private to the attempt. A concurrent append or trim
++        // invalidates the absence proof before EXEC; dropping it clears WATCH.
++        redis::cmd("WATCH")
++            .arg(stream)
++            .query_async::<_, ()>(conn)
++            .await?;
++        let (id, complete) = self.read_terminal(conn, bar).await?;
++        if let Some(id) = id {
++            return Ok(TerminalAppend::Confirmed {
++                id,
++                appended: false,
++            });
++        }
++        anyhow::ensure!(
++            complete,
++            "terminal absence could not be established within scan bound"
++        );
++        let appended: Option<(String,)> = redis::pipe()
++            .atomic()
++            .cmd("XADD")
++            .arg(stream)
++            .arg("MAXLEN")
++            .arg(self.config.trim.bars)
++            .arg("*")
++            .arg("payload")
++            .arg(json)
++            .query_async(conn)
++            .await?;
++        let (id,) = appended.ok_or_else(|| anyhow::anyhow!("terminal append WATCH conflict"))?;
++        Ok(TerminalAppend::Confirmed { id, appended: true })
++    }
+ }
+ 
+ #[async_trait]
+@@ -66,6 +171,110 @@ impl EventSink for RedisEventSink {
+         .await
+     }
+ 
++    async fn publish_terminal_bar(
++        &self,
++        bar: BarEvent,
++        end_utc: i64,
++        delivery: TerminalDelivery,
++    ) -> Result<TerminalAppend> {
++        anyhow::ensure!(
++            bar.close_time_utc.checked_add(TERMINAL_TF_SEC) == Some(end_utc),
++            "terminal label does not match end"
++        );
++        let fallback = matches!(delivery, TerminalDelivery::Fallback { .. });
++        anyhow::ensure!(
++            !fallback || bar.origin == crate::models::DataOrigin::Live,
++            "terminal fallback requires observed Live provenance"
++        );
++        let stream = &self.config.streams.bars;
++        // The isolated bars stream is the stable source lane. Envelope.source
++        // may be a per-process UUID and must not break restart deduplication.
++        let marker = format!(
++            "{stream}.baseline_t.{}:M10:{}",
++            bar.symbol, bar.close_time_utc
++        );
++        let envelope = Envelope::new(
++            Utc::now().timestamp(),
++            &self.config.source,
++            MessageType::Bar,
++            &bar,
++        );
++        let json = serde_json::to_string(&envelope)?;
++        let mut conn = match self.client.get_multiplexed_async_connection().await {
++            Err(error) if !fallback && redis_unavailable(&error, true) => {
++                return Ok(TerminalAppend::TransportUnavailable);
++            }
++            result => result?,
++        };
++        let result: RedisResult<(String, String)> = redis::cmd("EVAL")
++            .arg(include_str!("transport_redis/terminal_append.lua"))
++            .arg(2)
++            .arg(stream)
++            .arg(marker)
++            .arg(&bar.symbol)
++            .arg(bar.close_time_utc)
++            .arg(if fallback { "fallback" } else { "ordinary" })
++            .arg(end_utc)
++            .arg(TERMINAL_GRACE_SEC)
++            .arg(TERMINAL_DEADLINE_SEC)
++            .arg(self.config.trim.bars)
++            .arg(&json)
++            .query_async(&mut conn)
++            .await;
++        let (status, id) = match result {
++            Err(error) if !fallback && terminal_eval_rejected(&error) => {
++                warn!(symbol = %bar.symbol, label = bar.close_time_utc, "terminal EVAL rejected; checking ordinary append");
++                return match self
++                    .ordinary_terminal_without_eval(&mut conn, &bar, &json)
++                    .await
++                {
++                    Err(error)
++                        if error
++                            .downcast_ref::<redis::RedisError>()
++                            .is_some_and(|e| redis_unavailable(e, false)) =>
++                    {
++                        Ok(TerminalAppend::TransportUnavailable)
++                    }
++                    result => result,
++                };
++            }
++            Err(error) if !fallback && redis_unavailable(&error, false) => {
++                return Ok(TerminalAppend::TransportUnavailable);
++            }
++            result => result?,
++        };
++        if status.ends_with("_unmarked") {
++            warn!(symbol = %bar.symbol, label = bar.close_time_utc, %id,
++                "terminal row confirmed without marker");
++        }
++        match status.as_str() {
++            "appended" | "existing" | "appended_unmarked" | "existing_unmarked" => {
++                Ok(TerminalAppend::Confirmed {
++                    id,
++                    appended: status.starts_with("appended"),
++                })
++            }
++            "window_closed" => Ok(TerminalAppend::WindowClosed),
++            _ => anyhow::bail!("terminal append was not proven: {status}"),
++        }
++    }
++
++    async fn confirm_terminal_bar(&self, bar: &BarEvent) -> Result<Option<String>> {
++        let mut conn = self.client.get_multiplexed_async_connection().await?;
++        Ok(self.read_terminal(&mut conn, bar).await?.0)
++    }
++
++    async fn terminal_transport_unavailable(&self) -> bool {
++        let mut conn = match self.client.get_multiplexed_async_connection().await {
++            Ok(conn) => conn,
++            Err(error) => return redis_unavailable(&error, true),
++        };
++        redis::cmd("PING")
++            .query_async::<_, String>(&mut conn)
++            .await
++            .is_err_and(|error| redis_unavailable(&error, true))
++    }
++
+     async fn publish_order(&self, event: OrderEvent) -> Result<()> {
+         self.publish_event(
+             &self.config.streams.orders,
+diff --git a/alor-rs-main/alor-gateway/src/transport_redis/terminal_append.lua b/alor-rs-main/alor-gateway/src/transport_redis/terminal_append.lua
+new file mode 100644
+index 0000000000000000000000000000000000000000..d335880195f16a72d54bef25856cb92f766656d4
+--- /dev/null
++++ b/alor-rs-main/alor-gateway/src/transport_redis/terminal_append.lua
+@@ -0,0 +1,55 @@
++local stream, marker = KEYS[1], KEYS[2]
++local symbol, label = ARGV[1], tonumber(ARGV[2])
++local fallback, end_utc = ARGV[3] == 'fallback', tonumber(ARGV[4])
++local grace, deadline = tonumber(ARGV[5]), tonumber(ARGV[6])
++
++local function matches(row)
++    if not row then return false end
++    local fields = row[2]
++    for i = 1, #fields, 2 do
++        if fields[i] == 'payload' then
++            local ok, event = pcall(cjson.decode, fields[i + 1])
++            return ok and type(event) == 'table' and event.msg_type == 'bar'
++                and type(event.source) == 'string' and type(event.payload) == 'table'
++                and event.payload.symbol == symbol and event.payload.close_time_utc == label
++        end
++    end
++    return false
++end
++
++local function remember(id)
++    local result = redis.pcall('SET', marker, id, 'EX', 1209600)
++    return not result.err
++end
++
++local prior = redis.pcall('GET', marker)
++if type(prior) == 'string' and string.match(prior, '^%d+%-%d+$') then
++    local row = redis.call('XRANGE', stream, prior, prior, 'COUNT', 1)[1]
++    if matches(row) then return { 'existing', prior } end
++end
++
++-- Reconcile an earlier ordinary append, or a terminal row whose marker was lost.
++-- Do not suppress bootstrap when the corresponding row no longer exists.
++-- The baseline validator allows a small clock grace before the bar label.
++local min_id = string.format('%.0f', math.max(0, label - (end_utc - label)) * 1000)
++local max_id = fallback and string.format('%.0f', (end_utc + deadline) * 1000 - 1) or '+'
++local rows = redis.call('XREVRANGE', stream, max_id, min_id, 'COUNT', 513)
++for _, row in ipairs(rows) do
++    if matches(row) then
++        return { remember(row[1]) and 'existing' or 'existing_unmarked', row[1] }
++    end
++end
++
++if #rows > 512 then return { 'scan_bound', '' } end
++if fallback then
++    local clock = redis.call('TIME')
++    local now = tonumber(clock[1])
++    if now < end_utc + grace or now >= end_utc + deadline then
++        return { 'window_closed', '' }
++    end
++end
++
++-- Only an opted-in terminal label reaches this script. The stream row keeps the
++-- exact ordinary field layout and server-generated ID.
++local id = redis.call('XADD', stream, 'MAXLEN', ARGV[7], '*', 'payload', ARGV[8])
++return { remember(id) and 'appended' or 'appended_unmarked', id }
+diff --git a/alor-rs-main/alor-gateway/src/ws_hub.rs b/alor-rs-main/alor-gateway/src/ws_hub.rs
+index 3ac16e96336c069276e63b74d657f6484ae048e0..6cabe68fa45041116a19029886c08f3128a2cf81 100644
+--- a/alor-rs-main/alor-gateway/src/ws_hub.rs
++++ b/alor-rs-main/alor-gateway/src/ws_hub.rs
+@@ -1,4 +1,4 @@
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::sync::{
+     Arc,
+     atomic::{AtomicI64, AtomicU64, Ordering},
+@@ -6,7 +6,7 @@ use std::sync::{
+ use std::time::Duration;
+ 
+ use chrono::{DateTime, TimeZone, Utc};
+-use futures_util::{SinkExt, StreamExt};
++use futures_util::{FutureExt, SinkExt, StreamExt};
+ use parking_lot::RwLock;
+ use serde_json::Value;
+ use tokio::sync::mpsc;
+@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
+ use tracing::{debug, info, warn};
+ 
+ use crate::auth::TokenProvider;
+-use crate::config::AlorGatewayConfig;
++use crate::config::{AlorGatewayConfig, TERMINAL_DEADLINE_SEC, TERMINAL_GRACE_SEC};
+ use crate::data_quality::{IgnoredReason, PendingAcks};
+ use crate::gateway_events::{GatewayEvent, log_event};
+ use crate::health::ResyncMode;
+@@ -29,6 +29,12 @@ pub enum WsEvent {
+     Raw {
+         value: Value,
+         generation: u64,
++        received_at_utc: i64,
++    },
++    TerminalCheckpoint {
++        generation: u64,
++        observed_at_utc: i64,
++        bars: Vec<(String, String, i64)>,
+     },
+     Conn {
+         event: ConnEvent,
+@@ -94,6 +100,20 @@ struct Subscription {
+ struct SubscriptionManager {
+     desired_subscriptions: HashMap<String, Subscription>,
+     active_subscriptions: HashMap<String, Subscription>,
++    terminal_bars: Option<HashMap<String, TerminalBarsProof>>,
++}
++
++#[derive(Debug)]
++struct TerminalBarsProof {
++    guid: String,
++    status: TerminalAckStatus,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum TerminalAckStatus {
++    AwaitingAck,
++    Confirmed,
++    Rejected,
+ }
+ 
+ impl SubscriptionManager {
+@@ -109,6 +129,17 @@ impl SubscriptionManager {
+         if let Some(guid) = duplicate_pending_guid {
+             self.desired_subscriptions.remove(&guid);
+         }
++        if subscription.subscription_type == "bars"
++            && let Some(proofs) = &mut self.terminal_bars
++        {
++            proofs.insert(
++                subscription.symbol.clone(),
++                TerminalBarsProof {
++                    guid: subscription.guid.clone(),
++                    status: TerminalAckStatus::AwaitingAck,
++                },
++            );
++        }
+         self.desired_subscriptions
+             .insert(subscription.guid.clone(), subscription);
+     }
+@@ -126,6 +157,42 @@ impl SubscriptionManager {
+     fn reset(&mut self) {
+         self.desired_subscriptions.clear();
+         self.active_subscriptions.clear();
++        if let Some(proofs) = &mut self.terminal_bars {
++            proofs.clear();
++        }
++    }
++
++    fn observe_terminal_bars_ack(&mut self, guid: &str, value: &Value, generation: u64) {
++        let Some(proofs) = &mut self.terminal_bars else {
++            return;
++        };
++        let Some(code) = value.get("httpCode").and_then(Value::as_i64) else {
++            return;
++        };
++        let Some(active) = self.active_subscriptions.get(guid) else {
++            return;
++        };
++        let Some(proof) = proofs
++            .get_mut(&active.symbol)
++            .filter(|proof| proof.guid == guid)
++        else {
++            return;
++        };
++        // A rejection is sticky for this GUID, including across duplicate control frames.
++        let next = match code {
++            200 if proof.status == TerminalAckStatus::AwaitingAck => TerminalAckStatus::Confirmed,
++            400..=599 => TerminalAckStatus::Rejected,
++            _ => return,
++        };
++        if proof.status != next {
++            proof.status = next;
++            info!(symbol = %active.symbol, guid, generation, http_code = code,
++                terminal_ack_state = ?next, "terminal bars subscription proof changed");
++        }
++    }
++
++    fn terminal_bars_proof(&self, symbol: &str) -> Option<&TerminalBarsProof> {
++        self.terminal_bars.as_ref()?.get(symbol)
+     }
+ 
+     fn desired_count(&self) -> u32 {
+@@ -299,7 +366,11 @@ async fn connect_and_run(
+         .await?;
+     let (ws_stream, _) = tokio_tungstenite::connect_async(&cfg.ws_url).await?;
+     let (mut ws_sink, mut ws_stream) = ws_stream.split();
+-    let mut subscription_manager = SubscriptionManager::default();
++    let terminal_policy = cfg.terminal_bar.as_ref().filter(|c| c.enabled);
++    let mut subscription_manager = SubscriptionManager {
++        terminal_bars: terminal_policy.map(|_| HashMap::new()),
++        ..SubscriptionManager::default()
++    };
+     let last_ws_rx_ts = Arc::new(AtomicI64::new(Utc::now().timestamp()));
+     let mut heartbeat = tokio::time::interval(Duration::from_secs(cfg.ws_ping_interval_sec));
+ 
+@@ -360,6 +431,17 @@ async fn connect_and_run(
+     )
+     .await?;
+ 
++    let mut terminal_tick = terminal_policy.map(|_| {
++        let mut tick = tokio::time::interval(Duration::from_millis(250));
++        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++        tick
++    });
++    let mut terminal_clock = (tokio::time::Instant::now(), Utc::now().timestamp_millis());
++    let mut clock_unstable_until = terminal_clock.0;
++    let mut waiting_frame = None;
++    let mut last_checkpoint = None;
++    let mut terminal_windows_seen = HashSet::new();
++    let mut terminal_windows_closed = HashSet::new();
+     loop {
+         tokio::select! {
+             cmd = cmd_rx.recv() => {
+@@ -452,7 +534,63 @@ async fn connect_and_run(
+                 }
+                 ws_sink.send(Message::Ping(Vec::new().into())).await?;
+             }
+-            msg = ws_stream.next() => {
++            _ = async { terminal_tick.as_mut().expect("terminal tick enabled").tick().await }, if terminal_tick.is_some() && waiting_frame.is_none() => {
++                let instant = tokio::time::Instant::now();
++                let wall_ms = Utc::now().timestamp_millis();
++                let elapsed = instant.duration_since(terminal_clock.0).as_millis() as i64;
++                if (wall_ms - terminal_clock.1 - elapsed).abs() > 1_000 {
++                    clock_unstable_until = instant + Duration::from_secs(TERMINAL_GRACE_SEC as u64);
++                    warn!(generation, "terminal checkpoint deferred: wall clock step");
++                }
++                terminal_clock = (instant, wall_ms);
++                let now = wall_ms.div_euclid(1_000);
++                if instant < clock_unstable_until || last_checkpoint == Some(now) {
++                    continue;
++                }
++                let policy = terminal_policy.expect("terminal policy enabled");
++                for s in &policy.sessions {
++                    if s.end_utc <= now && now < s.end_utc + TERMINAL_DEADLINE_SEC {
++                        terminal_windows_seen.insert((&s.symbol, s.end_utc));
++                    }
++                    if now >= s.end_utc + TERMINAL_DEADLINE_SEC
++                        && terminal_windows_seen.contains(&(&s.symbol, s.end_utc))
++                        && terminal_windows_closed.insert((&s.symbol, s.end_utc))
++                    {
++                        let proof = subscription_manager.terminal_bars_proof(&s.symbol);
++                        info!(symbol = %s.symbol, end_utc = s.end_utc, generation,
++                            guid = ?proof.map(|p| p.guid.as_str()),
++                            terminal_ack_state = ?proof.map(|p| p.status),
++                            "terminal observation window ended");
++                    }
++                }
++                let bars: Vec<_> = policy.sessions.iter().filter_map(|s| {
++                    (s.end_utc + TERMINAL_GRACE_SEC <= now && now < s.end_utc + TERMINAL_DEADLINE_SEC)
++                        .then(|| subscription_manager.terminal_bars_proof(&s.symbol)
++                            .filter(|proof| proof.status == TerminalAckStatus::Confirmed)
++                            .map(|proof| (s.symbol.clone(), proof.guid.clone(), s.end_utc)))
++                        .flatten()
++                }).collect();
++                let age = now - last_ws_rx_ts.load(Ordering::SeqCst);
++                if bars.is_empty() || !(0..=cfg.ws_idle_timeout_sec as i64).contains(&age) {
++                    continue;
++                }
++                // Preserve data already readable by the WS owner before sending the FIFO marker.
++                if let Some(frame) = ws_stream.next().now_or_never() {
++                    waiting_frame = Some(frame);
++                    continue;
++                }
++                if event_tx.try_send(WsEvent::TerminalCheckpoint {
++                    generation, observed_at_utc: now, bars,
++                }).is_ok() {
++                    last_checkpoint = Some(now);
++                }
++            }
++            msg = async {
++                match waiting_frame.take() {
++                    Some(frame) => frame,
++                    None => ws_stream.next().await,
++                }
++            } => {
+                 match msg {
+                     Some(Ok(Message::Text(txt))) => {
+                         let now = Utc::now().timestamp();
+@@ -477,9 +615,10 @@ async fn connect_and_run(
+                                             .await;
+                                         continue;
+                                     }
++                                    subscription_manager.observe_terminal_bars_ack(&guid, &val, generation);
+                                 }
+                                 if event_tx
+-                                    .send(WsEvent::Raw { value: val, generation })
++                                    .send(WsEvent::Raw { value: val, generation, received_at_utc: now })
+                                     .await
+                                     .is_err()
+                                 {
+@@ -840,6 +979,7 @@ async fn send_and_ack(
+     )
+     .await?;
+     if let Some(subscription) = subscription_manager.activate_subscription(guid) {
++        subscription_manager.observe_terminal_bars_ack(guid, &ack, generation);
+         let subscription_type = subscription.subscription_type.clone();
+         log_event(GatewayEvent::Subscribed {
+             symbol: subscription.symbol,
+@@ -875,11 +1015,11 @@ async fn read_until_guid(
+     timeout_dur: Duration,
+     event_tx: &mpsc::Sender<WsEvent>,
+     bars_guid_map: &HashMap<String, String>,
+-    subscription_manager: &SubscriptionManager,
++    subscription_manager: &mut SubscriptionManager,
+     last_ws_rx_ts: &Arc<AtomicI64>,
+     generation: u64,
+ ) -> anyhow::Result<Value> {
+-    let fut = async move {
++    let fut = async {
+         while let Some(msg) = stream.next().await {
+             let msg = msg?;
+             if let Message::Text(txt) = msg {
+@@ -915,11 +1055,13 @@ async fn read_until_guid(
+                                     .await;
+                                 continue;
+                             }
++                            subscription_manager.observe_terminal_bars_ack(&guid, &val, generation);
+                         }
+                         let _ = event_tx
+                             .send(WsEvent::Raw {
+                                 value: val,
+                                 generation,
++                                received_at_utc: now,
+                             })
+                             .await;
+                     }
+@@ -1064,4 +1206,48 @@ mod tests {
+         assert!(manager.desired_subscriptions.contains_key("new-guid"));
+         assert!(!manager.desired_subscriptions.contains_key("old-guid"));
+     }
++
++    #[test]
++    fn terminal_proof_does_not_follow_stale_guids_or_cross_subscription_epochs() {
++        let terminal_manager = || SubscriptionManager {
++            terminal_bars: Some(HashMap::new()),
++            ..SubscriptionManager::default()
++        };
++        let ok = serde_json::json!({"httpCode": 200});
++        let rejected = serde_json::json!({"httpCode": 403});
++        let mut manager = terminal_manager();
++        manager.add_subscription(subscription("old", "S1", "bars", false));
++        manager.activate_subscription("old").unwrap();
++        manager.observe_terminal_bars_ack("old", &ok, 1);
++        assert_eq!(
++            manager.terminal_bars_proof("S1").unwrap().status,
++            TerminalAckStatus::Confirmed
++        );
++
++        manager.add_subscription(subscription("new", "S1", "bars", false));
++        manager.observe_terminal_bars_ack("old", &ok, 1);
++        manager.observe_terminal_bars_ack("new", &ok, 1);
++        assert_eq!(
++            manager.terminal_bars_proof("S1").unwrap().status,
++            TerminalAckStatus::AwaitingAck
++        );
++        manager.activate_subscription("new").unwrap();
++        manager.observe_terminal_bars_ack("new", &ok, 1);
++        manager.observe_terminal_bars_ack("old", &rejected, 1);
++        assert_eq!(
++            manager.terminal_bars_proof("S1").unwrap().status,
++            TerminalAckStatus::Confirmed
++        );
++
++        manager.reset();
++        assert!(manager.terminal_bars_proof("S1").is_none());
++        let mut next_connection = terminal_manager();
++        next_connection.add_subscription(subscription("next", "S1", "bars", false));
++        next_connection.activate_subscription("next").unwrap();
++        next_connection.observe_terminal_bars_ack("new", &ok, 2);
++        assert_eq!(
++            next_connection.terminal_bars_proof("S1").unwrap().status,
++            TerminalAckStatus::AwaitingAck
++        );
++    }
+ }
+diff --git a/alor-rs-main/alor-gateway/tests/terminal_redis.rs b/alor-rs-main/alor-gateway/tests/terminal_redis.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b94f7221ba4afe70ab6413a60a1b775d7d1642b
+--- /dev/null
++++ b/alor-rs-main/alor-gateway/tests/terminal_redis.rs
+@@ -0,0 +1,433 @@
++use std::path::Path;
++use std::process::{Child, Command, Stdio};
++use std::time::Duration;
++
++use alor_gateway::models::{BarEvent, DataOrigin};
++use alor_gateway::transport::{
++    EventSink, StreamNames, StreamTrimLimits, TerminalAppend, TerminalDelivery, TransportConfig,
++};
++use alor_gateway::transport_redis::RedisEventSink;
++use alor_protocol::{Envelope, MessageType};
++use chrono::Utc;
++
++struct OwnedRedis(Child);
++
++impl Drop for OwnedRedis {
++    fn drop(&mut self) {
++        let _ = self.0.kill();
++        let _ = self.0.wait();
++    }
++}
++
++async fn redis_at(
++    root: &Path,
++) -> (
++    OwnedRedis,
++    TransportConfig,
++    redis::aio::MultiplexedConnection,
++) {
++    let sock = root.join("redis.sock");
++    let _ = std::fs::remove_file(&sock);
++    let process = OwnedRedis(
++        Command::new("redis-server")
++            .args(["--port", "0", "--unixsocket"])
++            .arg(&sock)
++            .args([
++                "--unixsocketperm",
++                "700",
++                "--appendonly",
++                "yes",
++                "--appendfsync",
++                "always",
++                "--save",
++                "",
++                "--dir",
++            ])
++            .arg(root)
++            .stdout(Stdio::null())
++            .stderr(Stdio::null())
++            .spawn()
++            .expect("owned redis-server"),
++    );
++    let config = TransportConfig {
++        redis_url: format!("redis+unix://{}", sock.display()),
++        source: "fixture".into(),
++        streams: StreamNames {
++            bars: "fixture:bars".into(),
++            orders: "fixture:orders".into(),
++            trades: "fixture:trades".into(),
++            positions: "fixture:positions".into(),
++            snapshots: "fixture:snapshots".into(),
++            commands: "fixture:commands".into(),
++            acks: "fixture:acks".into(),
++            health: "fixture:health".into(),
++            dlq_prefix: "fixture:dlq".into(),
++        },
++        consumer_group: "fixture".into(),
++        consumer_name: "test".into(),
++        trim_maxlen: 8,
++        trim: StreamTrimLimits::uniform(8),
++        block_ms: 10,
++        claim_idle_ms: 5,
++    };
++    let client = redis::Client::open(config.redis_url.clone()).unwrap();
++    let conn = tokio::time::timeout(Duration::from_secs(8), async {
++        loop {
++            let attempt = async {
++                let mut conn = client.get_multiplexed_async_connection().await?;
++                let _: String = redis::cmd("PING").query_async(&mut conn).await?;
++                redis::RedisResult::Ok(conn)
++            };
++            if let Ok(conn) = attempt.await {
++                break conn;
++            }
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    })
++    .await
++    .expect("owned Redis ready");
++    (process, config, conn)
++}
++
++fn candle(label: i64, close: f64, origin: DataOrigin) -> BarEvent {
++    BarEvent {
++        symbol: "USDRUBF".into(),
++        close_time_utc: label,
++        o: 83.0,
++        h: 84.0,
++        l: 82.0,
++        c: close,
++        v: 10.0,
++        origin,
++    }
++}
++
++async fn rows(conn: &mut redis::aio::MultiplexedConnection) -> Vec<(String, Envelope<BarEvent>)> {
++    use redis::streams::StreamRangeReply;
++    let range = redis::cmd("XRANGE")
++        .arg("fixture:bars")
++        .arg("-")
++        .arg("+")
++        .query_async::<_, StreamRangeReply>(conn)
++        .await
++        .unwrap();
++    range
++        .ids
++        .into_iter()
++        .map(|row| {
++            assert_eq!(row.map.len(), 1, "same Redis field layout");
++            let envelope =
++                serde_json::from_str::<Envelope<BarEvent>>(&row.get::<String>("payload").unwrap())
++                    .unwrap();
++            assert_eq!(envelope.msg_type, MessageType::Bar);
++            (row.id, envelope)
++        })
++        .collect()
++}
++
++#[tokio::test]
++#[ignore = "requires redis-server; fixture starts a new private Unix-socket instance"]
++async fn terminal_append_reconciles_ambiguous_ack_restart_and_trim() {
++    let root = tempfile::tempdir().unwrap();
++    let (redis, config, mut conn) = redis_at(root.path()).await;
++    let sink = RedisEventSink::new(config.clone()).unwrap();
++    let end = Utc::now().timestamp() - 11;
++    let label = end - 600;
++    let delivery = TerminalDelivery::Fallback {
++        received_at_utc: end - 1,
++    };
++    // Discard the first result as if the response was lost after Redis wrote the row.
++    let _ = sink
++        .publish_terminal_bar(candle(label, 83.1, DataOrigin::Live), end, delivery)
++        .await
++        .unwrap();
++    let written = rows(&mut conn).await;
++    assert_eq!(written.len(), 1);
++    let id = written[0].0.clone();
++    let _: usize = redis::cmd("DEL")
++        .arg(format!("fixture:bars.baseline_t.USDRUBF:M10:{label}"))
++        .query_async(&mut conn)
++        .await
++        .unwrap();
++    assert_eq!(
++        sink.publish_terminal_bar(candle(label, 83.2, DataOrigin::Live), end, delivery)
++            .await
++            .unwrap(),
++        TerminalAppend::Confirmed {
++            id: id.clone(),
++            appended: false
++        }
++    );
++    assert_eq!(
++        sink.publish_terminal_bar(
++            candle(label, 83.3, DataOrigin::Live),
++            end,
++            TerminalDelivery::Ordinary
++        )
++        .await
++        .unwrap(),
++        TerminalAppend::Confirmed {
++            id: id.clone(),
++            appended: false
++        }
++    );
++    assert_eq!(
++        serde_json::to_value(rows(&mut conn).await).unwrap(),
++        serde_json::to_value(&written).unwrap()
++    );
++    drop(conn);
++    drop(redis);
++
++    let (_redis, mut config, mut conn) = redis_at(root.path()).await;
++    config.source = "different-process-identity".into();
++    let sink = RedisEventSink::new(config).unwrap();
++    assert_eq!(
++        serde_json::to_value(rows(&mut conn).await).unwrap(),
++        serde_json::to_value(&written).unwrap()
++    );
++    let history = candle(label, 83.4, DataOrigin::HistoryGap);
++    assert_eq!(
++        sink.publish_terminal_bar(history.clone(), end, TerminalDelivery::Ordinary)
++            .await
++            .unwrap(),
++        TerminalAppend::Confirmed {
++            id,
++            appended: false
++        }
++    );
++    for i in 1..=8 {
++        sink.publish_bar(candle(label + i * 600, 83.0, DataOrigin::Live))
++            .await
++            .unwrap();
++    }
++    assert!(
++        rows(&mut conn)
++            .await
++            .iter()
++            .all(|(_, row)| row.payload.close_time_utc != label)
++    );
++    assert!(matches!(
++        sink.publish_terminal_bar(history.clone(), end, TerminalDelivery::Ordinary)
++            .await
++            .unwrap(),
++        TerminalAppend::Confirmed { appended: true, .. }
++    ));
++    let restored = rows(&mut conn).await;
++    assert_eq!(
++        restored
++            .iter()
++            .filter(|(_, row)| row.payload.close_time_utc == label)
++            .count(),
++        1
++    );
++    assert_eq!(
++        serde_json::to_value(&restored.last().unwrap().1.payload).unwrap(),
++        serde_json::to_value(history).unwrap()
++    );
++}
++
++#[tokio::test]
++#[ignore = "requires redis-server; fixture starts a new private Unix-socket instance"]
++async fn skipped_fallback_keeps_ordinary_and_only_terminal_label_is_deduplicated() {
++    let root = tempfile::tempdir().unwrap();
++    let (_redis, config, mut conn) = redis_at(root.path()).await;
++    let sink = RedisEventSink::new(config).unwrap();
++    let end = Utc::now().timestamp() - 65;
++    let label = end - 600;
++    let live = candle(label, 83.0, DataOrigin::Live);
++    let delivery = TerminalDelivery::Fallback {
++        received_at_utc: end - 1,
++    };
++    assert_eq!(
++        sink.publish_terminal_bar(live, end, delivery)
++            .await
++            .unwrap(),
++        TerminalAppend::WindowClosed
++    );
++    assert!(rows(&mut conn).await.is_empty());
++    let old = candle(label, 83.1, DataOrigin::History);
++    assert!(matches!(
++        sink.publish_terminal_bar(old, end, TerminalDelivery::Ordinary)
++            .await
++            .unwrap(),
++        TerminalAppend::Confirmed { appended: true, .. }
++    ));
++    let ordinary = candle(label + 600, 83.3, DataOrigin::History);
++    sink.publish_bar(ordinary.clone()).await.unwrap();
++    sink.publish_bar(ordinary).await.unwrap();
++    assert_eq!(
++        rows(&mut conn).await.len(),
++        3,
++        "ordinary XADD did not acquire terminal dedup"
++    );
++}
++
++async fn restrict(
++    mut config: TransportConfig,
++    admin: &mut redis::aio::MultiplexedConnection,
++    deny: &str,
++) -> RedisEventSink {
++    redis::cmd("ACL")
++        .arg(&[
++            "SETUSER",
++            "terminal-fixture",
++            "reset",
++            "on",
++            ">test-only",
++            "~*",
++            "+@all",
++            deny,
++        ])
++        .query_async::<_, ()>(admin)
++        .await
++        .unwrap();
++    config
++        .redis_url
++        .push_str("?user=terminal-fixture&pass=test-only");
++    RedisEventSink::new(config).unwrap()
++}
++
++#[tokio::test]
++#[ignore = "requires redis-server; fixture starts a new private Unix-socket instance"]
++async fn ordinary_terminal_when_eval_is_denied_still_checks_retained_identity() {
++    let root = tempfile::tempdir().unwrap();
++    let (_redis, config, mut admin) = redis_at(root.path()).await;
++    let sink = restrict(config, &mut admin, "-eval").await;
++    let end = Utc::now().timestamp() - 3_600;
++    let bar = candle(end - 600, 83.1, DataOrigin::HistoryGap);
++    let first = sink
++        .publish_terminal_bar(bar.clone(), end, TerminalDelivery::Ordinary)
++        .await
++        .unwrap();
++    let TerminalAppend::Confirmed { id, appended: true } = first else {
++        panic!("no verified direct append: {first:?}");
++    };
++    assert_eq!(
++        sink.publish_terminal_bar(bar.clone(), end, TerminalDelivery::Ordinary)
++            .await
++            .unwrap(),
++        TerminalAppend::Confirmed {
++            id: id.clone(),
++            appended: false
++        }
++    );
++    assert_eq!(sink.confirm_terminal_bar(&bar).await.unwrap(), Some(id));
++    sink.publish_bar(candle(end, 83.2, DataOrigin::Live))
++        .await
++        .unwrap();
++    assert_eq!(rows(&mut admin).await.len(), 2);
++}
++
++#[tokio::test]
++#[ignore = "requires redis-server; fixture starts a new private Unix-socket instance"]
++async fn marker_denial_neither_hides_commit_nor_duplicates_late_recovery() {
++    let root = tempfile::tempdir().unwrap();
++    let (_redis, config, mut admin) = redis_at(root.path()).await;
++    let sink = restrict(config, &mut admin, "-set").await;
++    let end = Utc::now().timestamp() - 3_600;
++    let bar = candle(end - 600, 83.1, DataOrigin::HistoryGap);
++    let first = sink
++        .publish_terminal_bar(bar.clone(), end, TerminalDelivery::Ordinary)
++        .await
++        .unwrap();
++    let TerminalAppend::Confirmed { id, appended: true } = first else {
++        panic!("marker error hid a committed row: {first:?}");
++    };
++    assert_eq!(
++        sink.publish_terminal_bar(bar.clone(), end, TerminalDelivery::Ordinary)
++            .await
++            .unwrap(),
++        TerminalAppend::Confirmed {
++            id: id.clone(),
++            appended: false
++        }
++    );
++    assert_eq!(sink.confirm_terminal_bar(&bar).await.unwrap(), Some(id));
++    assert_eq!(rows(&mut admin).await.len(), 1);
++}
++
++#[tokio::test]
++#[ignore = "requires redis-server; fixture starts a new private Unix-socket instance"]
++async fn redis_error_after_xadd_is_recovered_without_a_second_late_row() {
++    let root = tempfile::tempdir().unwrap();
++    let (_redis, config, mut admin) = redis_at(root.path()).await;
++    let end = Utc::now().timestamp() - 3_600;
++    let bar = candle(end - 600, 83.1, DataOrigin::History);
++    let fixture = include_str!("../src/transport_redis/terminal_append.lua").replace(
++        "return { remember(id) and 'appended' or 'appended_unmarked', id }",
++        "return redis.error_reply('ERR fixture failed after XADD')",
++    );
++    let json =
++        serde_json::to_string(&Envelope::new(end, "fixture", MessageType::Bar, &bar)).unwrap();
++    let result: redis::RedisResult<()> = redis::cmd("EVAL")
++        .arg(fixture)
++        .arg(2)
++        .arg("fixture:bars")
++        .arg("fixture:marker")
++        .arg("USDRUBF")
++        .arg(bar.close_time_utc)
++        .arg("ordinary")
++        .arg(end)
++        .arg(10)
++        .arg(60)
++        .arg(8)
++        .arg(json)
++        .query_async(&mut admin)
++        .await;
++    assert!(
++        result
++            .unwrap_err()
++            .to_string()
++            .contains("failed after XADD")
++    );
++    let id = rows(&mut admin).await[0].0.clone();
++    let sink = RedisEventSink::new(config).unwrap();
++    assert_eq!(
++        sink.confirm_terminal_bar(&bar).await.unwrap(),
++        Some(id.clone())
++    );
++    assert_eq!(
++        sink.publish_terminal_bar(bar, end, TerminalDelivery::Ordinary)
++            .await
++            .unwrap(),
++        TerminalAppend::Confirmed {
++            id,
++            appended: false
++        }
++    );
++    assert_eq!(rows(&mut admin).await.len(), 1);
++}
++
++#[tokio::test]
++#[ignore = "requires redis-server; fixture starts a new private Unix-socket instance"]
++async fn reconciliation_includes_ordinary_row_written_inside_clock_grace() {
++    let root = tempfile::tempdir().unwrap();
++    let (_redis, config, mut admin) = redis_at(root.path()).await;
++    let label = Utc::now().timestamp() - 3_600;
++    let end = label + 600;
++    let bar = candle(label, 83.1, DataOrigin::History);
++    let json =
++        serde_json::to_string(&Envelope::new(label, "fixture", MessageType::Bar, &bar)).unwrap();
++    let id: String = redis::cmd("XADD")
++        .arg(&config.streams.bars)
++        .arg(format!("{}-0", (label - 2) * 1_000))
++        .arg("payload")
++        .arg(json)
++        .query_async(&mut admin)
++        .await
++        .unwrap();
++    let ordinary = RedisEventSink::new(config.clone()).unwrap();
++    let without_eval = restrict(config, &mut admin, "-eval").await;
++    for sink in [ordinary, without_eval] {
++        assert_eq!(
++            sink.publish_terminal_bar(bar.clone(), end, TerminalDelivery::Ordinary)
++                .await
++                .unwrap(),
++            TerminalAppend::Confirmed {
++                id: id.clone(),
++                appended: false
++            }
++        );
++    }
++    assert_eq!(rows(&mut admin).await.len(), 1);
++}
+diff --git a/alor-rs-main/alor-gateway/tests/ws_integration.rs b/alor-rs-main/alor-gateway/tests/ws_integration.rs
+index 21f5446db21b8d4a5732dba0602c03d18310a847..d89ef6ee0c380c93493a708785243f012403473c 100644
+--- a/alor-rs-main/alor-gateway/tests/ws_integration.rs
++++ b/alor-rs-main/alor-gateway/tests/ws_integration.rs
+@@ -2,9 +2,11 @@ mod support;
+ 
+ use std::time::Duration;
+ 
+-use alor_gateway::config::{AlorGatewayConfig, ControlCwsMode};
++use alor_gateway::auth::TokenProvider;
++use alor_gateway::config::{AlorGatewayConfig, ControlCwsMode, TerminalBarConfig, TerminalSession};
+ use alor_gateway::models::BarEvent;
+ use alor_gateway::supervisor::{GatewayHandle, Supervisor};
++use alor_gateway::ws_hub::{WsEvent, WsHub};
+ use alor_types::{Action, StrategyBar, StrategyContext, StrategyCore};
+ use serde_json::Value;
+ use tempfile::NamedTempFile;
+@@ -278,6 +280,155 @@ async fn delayed_ack_retry_ignores_old_guid() {
+     assert!(result.is_ok(), "test timed out");
+ }
+ 
++#[derive(Clone, Copy, Debug)]
++enum TerminalAckWire {
++    AckFirst,
++    WhileWaitingForPositions,
++    InMainReadLoop,
++    DataOnly,
++    Denied(i64),
++}
++
++#[tokio::test]
++async fn terminal_ack_order_does_not_change_ordinary_bar_delivery() {
++    futures_util::future::join_all(
++        [
++            TerminalAckWire::AckFirst,
++            TerminalAckWire::WhileWaitingForPositions,
++            TerminalAckWire::InMainReadLoop,
++            TerminalAckWire::DataOnly,
++            TerminalAckWire::Denied(401),
++            TerminalAckWire::Denied(403),
++        ]
++        .into_iter()
++        .map(assert_terminal_ack_wire),
++    )
++    .await;
++}
++
++async fn assert_terminal_ack_wire(wire: TerminalAckWire) {
++    let (server, mut requests) = MockWsServer::start().await.unwrap();
++    let mut cfg = test_config(server.ws_url(), String::new(), String::new(), String::new());
++    let end = chrono::Utc::now().timestamp() - 8;
++    cfg.tf_sec = 600;
++    cfg.ws_idle_timeout_sec = 30;
++    cfg.subscribe_ack_timeout_ms = 1000;
++    cfg.subscribe_ack_timeout_positions_ms = 1000;
++    cfg.terminal_bar = Some(TerminalBarConfig {
++        enabled: true,
++        sessions: vec![TerminalSession {
++            symbol: "TEST".into(),
++            session_date: "2026-12-10".into(),
++            end_utc: end,
++        }],
++    });
++    let token = TokenProvider::new_with_token(&cfg.oauth_url, &cfg.refresh_token, "test-token");
++    let (hub, mut events) = WsHub::start(cfg, token);
++    let bars_guid = timeout(Duration::from_secs(3), async {
++        let id = wait_for_connection(&mut requests).await;
++        let mut bars_guid = String::new();
++        loop {
++            let Some(MockWsEvent::Text { id: conn, text }) = requests.recv().await else {
++                continue;
++            };
++            assert_eq!(conn, id);
++            let guid = parse_guid(&text).unwrap();
++            let opcode = parse_opcode(&text).unwrap();
++            if opcode == "BarsGetAndSubscribe" {
++                bars_guid = guid;
++                let first = match wire {
++                    TerminalAckWire::AckFirst | TerminalAckWire::Denied(403) => {
++                        ack_for_guid(&bars_guid)
++                    }
++                    TerminalAckWire::Denied(code) => {
++                        serde_json::json!({"requestGuid": bars_guid, "httpCode": code}).to_string()
++                    }
++                    _ => bar_message("TEST", end - 1800, &bars_guid),
++                };
++                server.send_text(id, first).await.unwrap();
++                continue;
++            }
++            if opcode == "PositionsGetAndSubscribeV2" {
++                if matches!(wire, TerminalAckWire::Denied(403)) {
++                    let denied = serde_json::json!({"requestGuid": bars_guid, "httpCode": 403});
++                    server.send_text(id, denied.to_string()).await.unwrap();
++                }
++                if matches!(
++                    wire,
++                    TerminalAckWire::WhileWaitingForPositions | TerminalAckWire::Denied(_)
++                ) {
++                    server
++                        .send_text(id, ack_for_guid(&bars_guid))
++                        .await
++                        .unwrap();
++                }
++            }
++            server.send_text(id, ack_for_guid(&guid)).await.unwrap();
++            if opcode == "TradesGetAndSubscribeV2" {
++                if matches!(wire, TerminalAckWire::InMainReadLoop) {
++                    server
++                        .send_text(id, ack_for_guid(&bars_guid))
++                        .await
++                        .unwrap();
++                }
++                for label in [end - 1200, end - 600] {
++                    server
++                        .send_text(id, bar_message("TEST", label, &bars_guid))
++                        .await
++                        .unwrap();
++                }
++                break bars_guid;
++            }
++        }
++    })
++    .await
++    .expect("scripted subscriptions did not complete");
++
++    let mut ordinary = Vec::new();
++    let mut bars_acks = 0;
++    let mut checkpoint = false;
++    let _ = timeout(Duration::from_secs(3), async {
++        while let Some(event) = events.recv().await {
++            match event {
++                WsEvent::Raw {
++                    value, generation, ..
++                } => {
++                    assert_eq!(generation, 1, "{wire:?}");
++                    ordinary.extend(value.pointer("/data/time").and_then(Value::as_i64));
++                }
++                WsEvent::SubscriptionAck {
++                    subscription_type,
++                    generation,
++                } if subscription_type == "bars" => {
++                    assert_eq!(generation, 1, "{wire:?}");
++                    bars_acks += 1;
++                }
++                WsEvent::TerminalCheckpoint {
++                    bars, generation, ..
++                } => {
++                    assert_eq!(generation, 1, "{wire:?}");
++                    assert_eq!(
++                        bars,
++                        vec![("TEST".into(), bars_guid.clone(), end)],
++                        "{wire:?}"
++                    );
++                    checkpoint = true;
++                }
++                _ => {}
++            }
++        }
++    })
++    .await;
++    hub.shutdown().await;
++    assert_eq!(ordinary, [end - 1200, end - 600], "{wire:?}");
++    assert_eq!(bars_acks, 1, "{wire:?}");
++    assert_eq!(
++        checkpoint,
++        !matches!(wire, TerminalAckWire::DataOnly | TerminalAckWire::Denied(_)),
++        "{wire:?}"
++    );
++}
++
+ async fn wait_for_connection(events: &mut tokio::sync::mpsc::Receiver<MockWsEvent>) -> usize {
+     loop {
+         if let Some(MockWsEvent::Connected { id }) = events.recv().await {
+@@ -527,5 +678,6 @@ fn test_config(
+         action_scope_close_timeout_ms: 2_000,
+         data_report_path: Some(report_path),
+         bar_dump_path: Some(bar_dump_path),
++        terminal_bar: None,
+     }
+ }
+diff --git a/alor-rs-main/configs/examples/gateway.baseline-t.usdrubf.fixture.toml b/alor-rs-main/configs/examples/gateway.baseline-t.usdrubf.fixture.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..46b56bc2a61d62359e2b2932721d7342522bc5bc
+--- /dev/null
++++ b/alor-rs-main/configs/examples/gateway.baseline-t.usdrubf.fixture.toml
+@@ -0,0 +1,23 @@
++# Example for an owned mock broker and an isolated Redis. Not a deployment config.
++portfolio = "SYNTHETIC"
++exchange = "MOEX"
++instrument_group = "RFUD"
++symbols = ["USDRUBF"]
++tf_sec = 600
++ws_url = "ws://127.0.0.1:8133/ws/fixture"
++cws_url = "ws://127.0.0.1:8133/cws/fixture"
++oauth_url = "http://127.0.0.1:8133/oauth"
++refresh_token = "dummy-isolated"
++skip_history_bars = true
++skip_history_orders = true
++skip_history_positions = true
++health_listen_addr = "127.0.0.1:8091"
++
++[terminal_bar]
++enabled = false
++
++# Historical fixture only. End 23:50 MSK; terminal open label is 23:40 MSK.
++[[terminal_bar.sessions]]
++symbol = "USDRUBF"
++session_date = "2026-12-09"
++end_utc = 1796849400
