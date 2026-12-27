@@ -10,17 +10,28 @@ changes to production, and model promotion are out of scope.
   equivalent inputs. When comparing Baseline-T with the control, use
   terminal-disabled and terminal-enabled configurations to separate
   baseline behavior from the terminal patch.
-- Publish only a real terminal candle. Qualify timeliness, uniqueness,
-  reconnect, and restart independently. A timely terminal does not
-  imply that earlier required bars were present.
-- Keep one canonical input per instrument and label. Audit subsequent broker revisions
-  without silently rewriting accepted inputs or invoking the model
-  again. Distinguish a missing producer observation from confirmed
-  absence of trading.
+- Keep one canonical input per instrument and label. Audit subsequent
+  broker revisions without silently rewriting accepted inputs or
+  invoking the model again. Distinguish a missing producer observation
+  from confirmed absence of trading.
 - Measure source receipt, confirmed storage, and consumer delivery
   separately. A canonical ID that encodes a bar label is not an append
   timestamp. Record timing as unknown when evidence does not establish
   which side of a deadline the append occurred on.
+
+### Confirmed Terminal Requirement
+
+V2 must publish a genuine terminal candle within its publication
+deadline even when earlier bars in the same session are missing or
+late. Earlier-bar completeness must not gate or delay that publication.
+Keep the terminal candle's own calendar, source validation, and
+deduplication requirements. Do not synthesize missing candles.
+
+Assess session completeness and model eligibility separately. Record
+earlier gaps even when the terminal publication succeeds. A timely
+terminal does not resolve a gap or earn clean-session credit by itself.
+Qualify terminal timeliness, uniqueness, reconnect, and restart
+independently of complete-session qualification.
 
 ## Execution and Recovery
 
